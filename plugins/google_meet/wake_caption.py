@@ -5,9 +5,12 @@ from __future__ import annotations
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from typing import Callable
+
+from .action_timing import mark, turn_id
 
 _PUNCTUATION = " ,.!?;:—–-"
 _QUESTION_SETTLE_SECONDS = 1.0
@@ -92,8 +95,9 @@ class CaptionWake:
         self._marker_row = -1
         self._last: tuple[str, int, str, float] | None = None
         self._updated = 0.0
+        self._caption_at_ns = 0
         self._working = False
-        self._results: SimpleQueue[tuple[str, str | None, int | None]] = SimpleQueue()
+        self._results: SimpleQueue[tuple[str, str | None, int | None, str | None]] = SimpleQueue()
 
     def observe(self, entry: dict, now: float) -> None:
         row = entry.get("row")
@@ -133,6 +137,9 @@ class CaptionWake:
             else:
                 return
             self._updated = now
+        else:
+            return
+        self._caption_at_ns = time.time_ns()
 
     def _pending_question(self) -> str | None:
         if self._speaker is None:
@@ -166,38 +173,48 @@ class CaptionWake:
 
         if self._working:
             try:
-                answer, error, text_ready_at_ns = self._results.get_nowait()
+                answer, error, text_ready_at_ns, trace = self._results.get_nowait()
             except Empty:
                 return False
             self._working = False
             if answer:
-                error = self._enqueue_reply(answer, text_ready_at_ns)
+                error = self._enqueue_reply(answer, text_ready_at_ns, trace)
             state.set(wake_error=error)
 
         if question is None:
             return False
         self._speaker, self._parts = None, {}
         if question:
-            state.set(wake_questions=state.wake_questions + 1, wake_error=None)
-            self._working = True
-            threading.Thread(target=self._answer, args=(question,), name="meet-wake", daemon=True).start()
+            trace = uuid.uuid4().hex
+            token = turn_id.set(trace)
+            try:
+                mark("final_caption", at_ns=self._caption_at_ns)
+                mark("caption_settled", duration_ms=round((now - self._updated) * 1000, 3))
+                state.set(wake_questions=state.wake_questions + 1, wake_error=None)
+                self._working = True
+                mark("wake_worker_dispatched")
+                threading.Thread(target=self._answer, args=(question, trace), name="meet-wake", daemon=True).start()
+            finally:
+                turn_id.reset(token)
         return False
 
-    def _enqueue_reply(self, answer: str, text_ready_at_ns: int | None) -> str | None:
+    def _enqueue_reply(self, answer: str, text_ready_at_ns: int | None, trace: str | None) -> str | None:
         if self._can_queue_reply is not None and not self._can_queue_reply():
             return None
         from plugins.google_meet.process_manager import append_say
 
         try:
-            append_say(self._queue_path, answer, text_ready_at_ns=text_ready_at_ns)
+            append_say(self._queue_path, answer, text_ready_at_ns=text_ready_at_ns, trace_id=trace)
         except (OSError, TimeoutError):
             return "Could not queue the spoken response."
         if self._on_reply_queued is not None:
             self._on_reply_queued()
         return None
 
-    def _answer(self, question: str) -> None:
+    def _answer(self, question: str, trace: str | None = None) -> None:
+        token = turn_id.set(trace)
         try:
+            mark("wake_worker_started")
             if self._on_prompt:
                 answer = self._on_prompt(question)
             elif self._wake_session:
@@ -207,14 +224,18 @@ class CaptionWake:
             else:
                 answer = _answer(question)
             text_ready_at_ns = time.time_ns() if answer else None
+            mark("reply_text_ready", at_ns=text_ready_at_ns, ok=bool(answer))
             error = None if answer else "The profile model returned an empty answer."
             if answer and self._on_reply_queued is not None:
                 # The local Google Meet speaker can accept the reply from this thread.
-                error = self._enqueue_reply(answer, text_ready_at_ns)
+                error = self._enqueue_reply(answer, text_ready_at_ns, trace)
                 answer = ""
-            self._results.put((answer, error, text_ready_at_ns))
+            self._results.put((answer, error, text_ready_at_ns, trace))
         except Exception as exc:
             from plugins.meeting_wake_chat import WakeChatError
 
             error = str(exc) if isinstance(exc, WakeChatError) else f"Profile model request failed ({type(exc).__name__})."
-            self._results.put(("", error, None))
+            mark("wake_worker_failed", error_type=type(exc).__name__)
+            self._results.put(("", error, None, trace))
+        finally:
+            turn_id.reset(token)

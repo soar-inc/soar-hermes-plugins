@@ -20,10 +20,12 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from types import SimpleNamespace
 from typing import Optional
 
 from hermes_cli.browser_runtime import chromium_executable
+from plugins.google_meet.action_timing import mark
 from plugins.google_meet.wake_caption import CaptionWake
 from utils import atomic_json_write
 
@@ -256,10 +258,12 @@ def _visible(locator):
     return _quiet(lambda: locator.first if locator.first.count() and locator.first.is_visible() else None)
 
 
-def _pcm_tail_loop(proc, pcm_path: Path, stop_flag: dict, poll_interval: float = 0.005) -> None:
+def _pcm_tail_loop(proc, pcm_path: Path, stop_flag: dict, poll_interval: float = 0.005, *,
+                   pcm_markers: SimpleQueue[tuple[int, str]] | None = None) -> None:
     """Follow ``speaker.pcm`` as it grows and forward every appended chunk to the pump's stdin.
     The pump itself would hit EOF on the (empty) file at start-up and exit; this thread keeps
     feeding it until the stop flag is set or the pump dies."""
+    marker = None
     try:
         with open(pcm_path, "rb") as f:
             while not stop_flag.get("stop") and proc.poll() is None:
@@ -269,6 +273,20 @@ def _pcm_tail_loop(proc, pcm_path: Path, stop_flag: dict, poll_interval: float =
                     continue
                 proc.stdin.write(chunk)
                 proc.stdin.flush()
+                if pcm_markers is not None:
+                    delivered_at = time.time_ns()
+                    position = f.tell()
+                    while True:
+                        if marker is None:
+                            try:
+                                marker = pcm_markers.get_nowait()
+                            except Empty:
+                                break
+                        offset, trace = marker
+                        if offset >= position:
+                            break
+                        mark("first_pcm_to_bridge", at_ns=delivered_at, trace_id=trace)
+                        marker = None
     except (OSError, ValueError):
         pass  # pump exited / pipe closed (BrokenPipeError, write on closed stdin): nothing left to stream to
     finally:
@@ -276,7 +294,7 @@ def _pcm_tail_loop(proc, pcm_path: Path, stop_flag: dict, poll_interval: float =
 
 
 def _start_pcm_pump(rt: dict, bridge_info: dict, pcm_path: Path, state: _BotState,
-                    stop_flag: dict) -> None:
+                    stop_flag: dict, *, pcm_markers: SimpleQueue[tuple[int, str]] | None = None) -> None:
     """Stream the growing ``speaker.pcm`` (24kHz s16le mono) into the device Chrome's fake mic reads.
     The pump reads raw PCM from stdin so audio appended after start-up is still played —
     pointed at the file it would read the empty sink to EOF and exit before Realtime spoke."""
@@ -310,7 +328,8 @@ def _start_pcm_pump(rt: dict, bridge_info: dict, pcm_path: Path, state: _BotStat
         state.set(error=f"macOS pcm pump failed to start: {e}")
         return
     rt["pcm_tail_thread"] = threading.Thread(
-        target=_pcm_tail_loop, args=(rt["pcm_pump"], pcm_path, stop_flag), name="meet-pcm-tail", daemon=True)
+        target=_pcm_tail_loop, args=(rt["pcm_pump"], pcm_path, stop_flag),
+        kwargs={"pcm_markers": pcm_markers}, name="meet-pcm-tail", daemon=True)
     rt["pcm_tail_thread"].start()
 
 
@@ -321,12 +340,14 @@ def _start_realtime_speaker(rt: dict, cfg: _BotConfig, stop_flag: dict, state: _
     pcm_path.write_bytes(b"")  # clean sink file per session
     queue_path.touch()  # so the speaker poller doesn't error on first iteration
     phase = "import"
+    pcm_markers: SimpleQueue[tuple[int, str]] = SimpleQueue()
     try:
         from plugins.google_meet.realtime.openai_client import RealtimeSession, RealtimeSpeaker
         phase = "connect"
         session = RealtimeSession(
             api_key=cfg.realtime_api_key, model=cfg.realtime_model, voice=cfg.realtime_voice,
-            instructions=cfg.realtime_instructions, audio_sink_path=pcm_path, sample_rate=24000)
+            instructions=cfg.realtime_instructions, audio_sink_path=pcm_path, sample_rate=24000,
+            pcm_markers=pcm_markers)
         session.connect()
     except Exception as e:
         state.set(error=f"realtime {phase} failed: {e}")
@@ -343,7 +364,7 @@ def _start_realtime_speaker(rt: dict, cfg: _BotConfig, stop_flag: dict, state: _
 
     rt["speaker_thread"] = threading.Thread(target=_speaker_loop, name="meet-speaker", daemon=True)
     rt["speaker_thread"].start()
-    _start_pcm_pump(rt, rt["bridge_info"], pcm_path, state, stop_flag)
+    _start_pcm_pump(rt, rt["bridge_info"], pcm_path, state, stop_flag, pcm_markers=pcm_markers)
     state.set(realtime_ready=True)
 
 

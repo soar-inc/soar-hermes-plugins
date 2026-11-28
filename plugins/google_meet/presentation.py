@@ -12,9 +12,12 @@ import threading
 import time
 from concurrent.futures import Future, TimeoutError
 from contextlib import suppress
+from contextvars import copy_context
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from urllib.parse import urljoin, urlsplit
+
+from .action_timing import action_id, mark, measure
 
 _FLOWMIND = "https://build.soar.inc"
 _DASHBOARD = f"{_FLOWMIND}/dashboard"
@@ -330,6 +333,7 @@ class Presentation:
         self.until = 0.0
         self.requests = SimpleQueue()
         self.pending = None
+        self.pending_context = None
         self.closed = threading.Event()
 
     def request(self, action, args) -> str:
@@ -337,12 +341,19 @@ class Presentation:
         if self.closed.is_set():
             return json.dumps({"ok": False, "error": "Dev is no longer in the call."})
         result = Future()
-        self.requests.put((action, args, result))
+        token = action_id.set(secrets.token_hex(8))
         try:
-            return json.dumps(result.result(timeout=45))
-        except TimeoutError:
-            result.cancel()
-            return json.dumps({"ok": False, "error": "The presentation action timed out."})
+            mark("browser_request_queued", action=action)
+            self.requests.put((action, args, result, copy_context()))
+            try:
+                report = result.result(timeout=45)
+            except TimeoutError:
+                result.cancel()
+                report = {"ok": False, "error": "The presentation action timed out."}
+            mark("browser_request_finished", action=action, ok=bool(report.get("ok")))
+            return json.dumps(report)
+        finally:
+            action_id.reset(token)
 
     def _phase(self, phase: str, error: str | None = None) -> None:
         self.phase = phase
@@ -350,6 +361,7 @@ class Presentation:
 
     def _complete(self, result) -> None:
         future, self.pending = self.pending, None
+        self.pending_context = None
         if future is not None and not future.cancelled():
             with suppress(Exception):
                 future.set_result(result)
@@ -369,7 +381,8 @@ class Presentation:
         previous = tab.url
         self.navigation_errors.clear()
         try:
-            response = tab.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            with measure("browser_navigation"):
+                response = tab.goto(url, wait_until="domcontentloaded", timeout=timeout)
         except Exception as exc:
             error = (self.navigation_errors[-1] if self.navigation_errors
                      else PresentationError("The requested page couldn't load."))
@@ -436,11 +449,13 @@ class Presentation:
                 raise PresentationError("Couldn't prepare the original tab for navigation.")
             try:
                 destination = self._load_page(tab, url)
+                mark("share_page_ready")
                 if ((urlsplit(destination).hostname, urlsplit(destination).port or 443)
                         != (urlsplit(url).hostname, urlsplit(url).port or 443) or cancelled()
                         or lease.assert_agent_may_act().epoch != epoch):
                     raise PresentationError("The destination or Bot Screen control changed during navigation.")
-                self._finish_navigation(tab, destination)
+                with measure("capture_restored_after_navigation"):
+                    self._finish_navigation(tab, destination)
             except Exception as exc:
                 try:
                     if lease.assert_agent_may_act().epoch != epoch:
@@ -488,8 +503,10 @@ class Presentation:
             tab.route("**/*", lambda route: _page_route(route, navigation_errors=self.navigation_errors))
             tab.on("popup", lambda popup: popup.close())
             final_url = self._load_page(tab, url)
+            mark("share_page_ready")
             if self.native_picker:
-                self._fit_shared_page_width(tab)
+                with measure("share_page_fit"):
+                    self._fit_shared_page_width(tab)
             self._tag_page(tab)
             lease.assert_agent_may_act()
             window = None
@@ -510,7 +527,8 @@ class Presentation:
                 raise PresentationError("Couldn't focus the Meet browser for the Chrome tab picker.")
             if lease.assert_agent_may_act().epoch != admitted.epoch:
                 raise PresentationError("Bot Screen control changed before opening the tab chooser.")
-            self._open_share_menu(native=picker is not None)
+            with measure("meet_present_menu"):
+                self._open_share_menu(native=picker is not None)
         except Exception:
             with suppress(Exception):
                 self._capture("disarm")
@@ -634,6 +652,7 @@ class Presentation:
         )
         control = _unique_visible(controls)
         box = control.bounding_box(timeout=1000) if control is not None else None
+        mark("click_label_resolved", found=box is not None)
         if box is None:
             return {"ok": False, "error": "No unique visible link or button matched that label."}
         screen_x, screen_y, scale = self._viewport_screen_origin(tab)
@@ -659,27 +678,78 @@ class Presentation:
                 or lease.assert_agent_may_act().epoch != target["epoch"]):
             raise PresentationError("The shared tab lost focus or changed before the input.")
 
+    def _label_click(self, args, cancelled) -> dict:
+        target = self._computer_use_target()
+        tab, label = self.tab, args["label"]
+        controls = tab.get_by_role("link", name=label, exact=True, disabled=False).or_(
+            tab.get_by_role("button", name=label, exact=True, disabled=False),
+        )
+        matches = []
+        try:
+            with measure("click_label_lookup", method="label"):
+                matches = controls.element_handles()
+                visible = [item for item in matches if item.is_visible()]
+            mark("click_label_resolved", found=len(visible) == 1)
+            if len(visible) > 1:
+                return {"ok": False, "next_action": "clarify", "error": "Several visible controls match that label."}
+            if not visible:
+                return {"ok": False, "next_action": "capture", "error": "No visible, enabled control matched that label."}
+
+            control = visible[0]
+            box = control.bounding_box()
+            if box is None:
+                return {"ok": False, "next_action": "capture", "error": "The matching control is no longer visible."}
+            origin = self._viewport_screen_origin(tab)
+            screen_x, screen_y, scale = origin
+            left, top, width, height = target["bounds"]
+            point = (round((screen_x + box["x"] + box["width"] / 2) * scale - left),
+                     round((screen_y + box["y"] + box["height"] / 2) * scale - top))
+            if not (0 <= point[0] < width and 0 <= point[1] < height):
+                return {"ok": False, "next_action": "capture", "error": "The matching control is outside the shared window."}
+            if self.tab is not tab or tab.url != target["url"]:
+                raise PresentationError("The shared tab changed before the click.")
+            self._verify_input_target(target, cancelled)
+            with measure("click_window_binding"):
+                bound = args["bind_window"](target)
+            mark("click_window_bound", ok=bound)
+            if not bound:
+                return {"ok": False, "next_action": "capture", "error": "The driver could not bind the shared window."}
+            # Backend startup can take time. Hit-test the control after binding.
+            return self._click_shared_point(target, point, label, args["click"], cancelled, origin, control=control)
+        finally:
+            for item in matches:
+                with suppress(Exception):
+                    item.dispose()
+
     def _coordinate_click(self, args, cancelled) -> dict:
         target = self._input_target(args, cancelled)
-        left, top, width, height = target["bounds"]
+        _, _, width, height = target["bounds"]
         if args["size"] != (width, height):
             raise PresentationError("The screenshot does not match the shared window's size.")
         x, y = args["point"]
         if not (0 <= x < width and 0 <= y < height):
             raise PresentationError("That point is outside the shared browser window.")
+        origin = self._viewport_screen_origin(self.tab)
+        return self._click_shared_point(target, (x, y), args["label"], args["click"], cancelled, origin)
+
+    def _click_shared_point(self, target, point, label, click, cancelled, origin, *, control=None) -> dict:
         tab = self.tab
-        label = args["label"]
-        screen_x, screen_y, scale = self._viewport_screen_origin(tab)
-        hit = tab.evaluate(r"""([x, y, label]) => {
+        x, y = point
+        left, top, _, _ = target["bounds"]
+        screen_x, screen_y, scale = origin
+        hit = tab.evaluate(r"""([x, y, label, expected]) => {
             const node = document.elementFromPoint(x, y);
             const control = node?.closest('a[href], button, [role=button], [role=link]');
             const norm = text => (text ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
-            if (!control || control.matches(':disabled, [aria-disabled=true]') ||
-                ![control.innerText, control.getAttribute('aria-label')].some(text => norm(text) === norm(label))) {
+            if (!control || (expected && control !== expected) ||
+                (!expected && ![control.innerText, control.getAttribute('aria-label')].some(text => norm(text) === norm(label)))) {
                 return null;
             }
-            if (control.hasAttribute('download') || (control.target && control.target !== '_self')) return null;
-            if (control instanceof HTMLAnchorElement && new URL(control.href).origin !== location.origin) return null;
+            if (control.matches(':disabled') || control.closest('[aria-disabled=true]') ||
+                control.hasAttribute('download') || (control.target && control.target !== '_self') ||
+                (control instanceof HTMLAnchorElement && new URL(control.href).origin !== location.origin)) {
+                return {blocked: true};
+            }
             window.__hermesShareClickObserved = false;
             const observe = event => {
                 if (event.isTrusted && event.composedPath().includes(control)) {
@@ -690,15 +760,21 @@ class Presentation:
             window.addEventListener('click', observe, true);
             setTimeout(() => window.removeEventListener('click', observe, true), 3000);
             return {href: control instanceof HTMLAnchorElement ? control.href : null};
-        }""", [(left + x) / scale - screen_x, (top + y) / scale - screen_y, label])
+        }""", [(left + x) / scale - screen_x, (top + y) / scale - screen_y, label, control])
+        if hit is None and control is not None:
+            return {"ok": False, "next_action": "capture", "error": "The matching control is obscured or moved."}
         if hit is None:
             raise PresentationError("That point doesn't match a visible control on the shared page.")
+        if hit.get("blocked"):
+            raise PresentationError("That control is disabled or would leave the shared tab or site.")
         destination = _presentation_url(hit["href"]) if hit["href"] else None
         if destination and _sign_in_path(destination):
             raise PresentationError("That link opens a sign-in page.")
         self._verify_input_target(target, cancelled)
+        mark("click_target_verified")
 
-        raw = args["click"]({"action": "click", "coordinate": [x, y], "delivery_mode": "foreground"})
+        with measure("click_driver_call", method="label" if control is not None else "coordinate"):
+            raw = click({"action": "click", "coordinate": [x, y], "delivery_mode": "foreground"})
         result = json.loads(raw) if isinstance(raw, str) else raw
         if not isinstance(result, dict) or not result.get("ok"):
             return {"ok": False, "error": "computer_use couldn't click that shared-page control."}
@@ -707,7 +783,9 @@ class Presentation:
         observed = False
         with suppress(Exception):
             observed = tab.evaluate("window.__hermesShareClickObserved === true")
-        if not observed and (not destination or tab.url != destination):
+        navigated = bool(destination and tab.url == destination)
+        mark("click_result_observed", trusted_click=observed, navigation_observed=navigated)
+        if not observed and not navigated:
             raise PresentationError("The shared page did not confirm the click.")
         return {"ok": True, "action": "click", "label": label}
 
@@ -822,16 +900,21 @@ class Presentation:
 
     def _dispatch(self) -> None:
         try:
-            action, args, result = self.requests.get_nowait()
+            action, args, result, context = self.requests.get_nowait()
         except Empty:
             return
-        if result.cancelled():
-            return
-        if action in ("computer-use-target", "computer-use-coordinate", "computer-use-control-point",
+        if not result.cancelled():
+            context.run(self._dispatch_request, action, args, result)
+
+    def _dispatch_request(self, action, args, result) -> None:
+        mark("browser_request_dispatched", action=action)
+        if action in ("computer-use-target", "computer-use-coordinate", "computer-use-control-point", "computer-use-label-click",
                       "computer-use-shared-input", "computer-use-section"):
             try:
                 if action == "computer-use-coordinate":
                     target = self._coordinate_click(args, result.cancelled)
+                elif action == "computer-use-label-click" and self.native_picker:
+                    target = self._label_click(args, result.cancelled)
                 elif action == "computer-use-shared-input":
                     target = self._shared_input(args, result.cancelled)
                 elif action == "computer-use-section" and self.native_picker:
@@ -859,11 +942,13 @@ class Presentation:
             result.set_result({"ok": False, "error": "A tab presentation is already starting."})
             return
         if self.phase == "presenting":
+            mark("share_route_selected", route="reuse_tab")
             if action != "computer-use-share" or not self.native_picker:
                 result.set_result({"ok": False, "error": "A tab presentation is already active."})
                 return
             try:
-                url = _presentation_url(args.get("url"))
+                with measure("share_url_validated"):
+                    url = _presentation_url(args.get("url"))
                 title = self._display_title(args.get("title"), url)
                 report = self.show_in_shared_tab(url, title, result.cancelled)
             except PresentationError as exc:
@@ -874,9 +959,12 @@ class Presentation:
                 with suppress(Exception):
                     result.set_result(report)
             return
+        mark("share_route_selected", route="new_tab")
         self.pending = result
+        self.pending_context = copy_context()
         try:
-            url = _presentation_url(args.get("url"))
+            with measure("share_url_validated"):
+                url = _presentation_url(args.get("url"))
             picker = args.get("picker") if action == "computer-use-share" else None
             self.start(url, self._display_title(args.get("title"), url), picker=picker)
         except PresentationSignInRequired as exc:
@@ -893,6 +981,12 @@ class Presentation:
 
     def poll(self) -> None:
         self._dispatch()
+        if self.pending_context is not None:
+            self.pending_context.run(self._poll_state)
+        else:
+            self._poll_state()
+
+    def _poll_state(self) -> None:
         if self.pending is not None and self.pending.cancelled():
             self._failure("The presentation request expired.")
             return
@@ -911,20 +1005,25 @@ class Presentation:
         if self.phase == "verifying-presentation":
             capture = self._capture()
             if capture == "capturing":
+                mark("meet_capture_confirmed")
                 self.picker_maybe_stale = False
                 self._phase("presenting")
                 self._complete({"ok": True, "state": "presenting", "title": self.title})
             elif capture == "armed" and (tab := _control(self.meet, _TAB, role="menuitem")):
                 from tools.bot_desktop import lease
                 lease.assert_agent_may_act()
-                tab.click(timeout=2_000)
+                with measure("meet_tab_source_selected"):
+                    tab.click(timeout=2_000)
             elif capture == "selecting" and self.picker is not None and time.monotonic() < self.until:
                 from plugins.google_meet.picker import PickerDismissed, PickerError
 
                 picker, self.picker = self.picker, None
+                mark("chrome_picker_opened")
                 try:
-                    picker(self.picker_window, self._picker_pending)
+                    with measure("chrome_picker"):
+                        picker(self.picker_window, self._picker_pending)
                 except PickerDismissed:
+                    mark("chrome_picker_retry")
                     try:
                         self._retry_dismissed_picker(picker)
                     except PresentationError as exc:
@@ -989,7 +1088,7 @@ class Presentation:
         self._complete(error)
         while True:
             try:
-                _, _, future = self.requests.get_nowait()
+                _, _, future, _ = self.requests.get_nowait()
             except Empty:
                 return
             if not future.cancelled():

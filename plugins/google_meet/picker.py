@@ -10,6 +10,9 @@ import re
 import subprocess
 import time
 
+from .action_timing import mark, measure
+
+
 class PickerError(RuntimeError):
     """The native chooser could not be operated safely."""
 
@@ -141,7 +144,8 @@ def select_tab(handler, session: str, window: tuple[int, int], still_selecting, 
     def inspect():
         check()
         with _backend_for_call(session) as backend:
-            points = _capture_picker(backend, window)
+            with measure("picker_screenshot"):
+                points = _capture_picker(backend, window)
         check()
         return points
 
@@ -172,11 +176,14 @@ def select_tab(handler, session: str, window: tuple[int, int], still_selecting, 
             points = wait_for(lambda points: not points[3] and points[4])
             if points is None:
                 raise PickerError("Chrome didn't show the requested tab in its chooser.")
-            click(points[0])
+            with measure("picker_tab_click"):
+                click(points[0])
             points = wait_for(lambda points: points[3])
             if points is None:
                 raise PickerError("Chrome didn't confirm the requested tab was selected.")
-            click(points[2])
+            mark("picker_tab_selection_confirmed")
+            with measure("picker_share_click"):
+                click(points[2])
             return True
         except Exception as exc:
             # Re-capture under the same lease, even if the first capture was unknown.

@@ -13,6 +13,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+from .action_timing import mark, turn_id
 from .model_timing import measure_model_request, measure_preparation
 from .voice_tools import PRESENTATION_TOOLSET, voice_tools
 
@@ -60,6 +61,8 @@ def _timed(timings: dict[str, Any], step: str):
 
 def _log_setup(phase: str, timings: dict[str, Any], error: str | None) -> None:
     record = {"phase": phase, "ok": error is None, **timings}
+    if trace := turn_id.get():
+        record["turn_id"] = trace
     if error is not None:
         record["error_type"] = error
     print("MEET_AGENT_TIMING " + json.dumps(record), file=sys.stderr, flush=True)
@@ -247,6 +250,31 @@ class MeetAgentTurn:
         finally:
             _log_setup("warm_up", timings, error)
 
+    @staticmethod
+    @contextmanager
+    def _measure_tools(agent):
+        trace = turn_id.get()
+        if trace is None:
+            yield
+            return
+        prior_start, prior_complete = agent.tool_start_callback, agent.tool_complete_callback
+
+        def started(call_id, name, args):
+            mark("agent_tool_started", trace_id=trace, tool=name, call_id=call_id)
+            if prior_start is not None:
+                prior_start(call_id, name, args)
+
+        def completed(call_id, name, args, result):
+            mark("agent_tool_completed", trace_id=trace, tool=name, call_id=call_id)
+            if prior_complete is not None:
+                prior_complete(call_id, name, args, result)
+
+        agent.tool_start_callback, agent.tool_complete_callback = started, completed
+        try:
+            yield
+        finally:
+            agent.tool_start_callback, agent.tool_complete_callback = prior_start, prior_complete
+
     def __call__(self, question: str) -> str:
         from plugins.meeting_wake_chat import WakeChatError, validate_wake_chat
 
@@ -287,7 +315,7 @@ class MeetAgentTurn:
                         if not db.get_session(self.session_id):
                             raise WakeChatError("The meeting's Hermes chat no longer exists.")
                         history = db.get_messages_as_conversation(self.session_id, include_ancestors=True)
-                with measure_model_request(agent, timings) as final_text_ready:
+                with self._measure_tools(agent), measure_model_request(agent, timings) as final_text_ready:
                     with _timed(timings, "model_turn"):
                         result = agent.run_conversation(question, conversation_history=history)
                     if not self.session_id and isinstance(result.get("messages"), list):

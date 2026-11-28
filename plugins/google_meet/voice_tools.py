@@ -9,12 +9,14 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
+from .action_timing import mark, measure, turn_id
+
 PRESENTATION_TOOLSET = "meet-presentation"
 _COMPUTER_USE = "computer_use"
 _SHARED_TAB_INSTRUCTIONS = (
-    " For a requested click, capture the actively shared page first and use "
-    "a page control from that capture. If it has no number, capture with its exact visible "
-    "label to get screenshot coordinates, then click using that label and the coordinates. "
+    " For a named control, use click with its exact visible label. If the tool asks for "
+    "clarification, ask the participant which control they mean. If it requests a capture, "
+    "capture with the label, then click the numbered control or use the screenshot coordinates and label. "
     "Capture the shared tab before scrolling or typing. For typing, pass the field label, "
     "or omit it to use the already focused editable field. To show another URL, call share_tab "
     "directly and keep the current presentation running. When asked to go to a named section of "
@@ -74,12 +76,29 @@ def _shared_tab_computer_use(presentation):
         finally:
             reset_current_session_key(token)
 
+    def bind_shared_window(target):
+        from tools.computer_use.tool import _backend_for_call
+
+        # Bind the browser's verified window only. The input still goes through
+        # the registered computer_use handler and its foreground approval.
+        token = set_current_session_key(backend_session)
+        try:
+            with _backend_for_call(backend_session) as backend:
+                bind = getattr(backend, "_set_active_target", None)
+                if not callable(bind):
+                    return False
+                bind({"pid": target["pid"], "window_id": target["window_id"]})
+                return True
+        finally:
+            reset_current_session_key(token)
+
     def run_on_shared_tab(args, **kwargs):
         nonlocal captured_target, captured_size
         action = args.get("action")
         if action == "share_tab" and presentation.native_picker:
             from plugins.google_meet.picker import select_tab
 
+            mark("share_url_selected")
             return presentation.request("computer-use-share", {
                 "url": args.get("url"),
                 "title": args.get("title"),
@@ -118,10 +137,18 @@ def _shared_tab_computer_use(presentation):
             return json.dumps({"error": "While presenting, this tool can capture the shared page and click its controls."})
         element = args.get("element")
         coordinate = args.get("coordinate")
+        label = args.get("label")
+        if (action == "click" and presentation.native_picker
+                and label is not None and element is None and coordinate is None):
+            if not isinstance(label, str) or not 0 < len(label.strip()) <= 120:
+                return json.dumps({"ok": False, "error": "Give the visible label of the shared-page control."})
+            captured_target, captured_size = None, None
+            return presentation.request("computer-use-label-click", {
+                "label": label.strip(), "bind_window": bind_shared_window, "click": foreground,
+            })
         if action == "click" and captured_target is None:
             return json.dumps({"error": "Capture the shared page before clicking."})
         if action == "click" and coordinate is not None:
-            label = args.get("label")
             if (element is not None or captured_size is None
                     or not _is_point(coordinate)
                     or not isinstance(label, str) or not label.strip() or len(label) > 120):
@@ -151,13 +178,15 @@ def _shared_tab_computer_use(presentation):
             approval_token = set_current_session_key(backend_session)
             try:
                 approve_session(backend_session, "cua:click:background")
-                return original({"action": "click", "element": element}, **kwargs)
+                with measure("click_driver_call", method="numbered"):
+                    return original({"action": "click", "element": element}, **kwargs)
             finally:
                 reset_current_session_key(approval_token)
 
         captured_target, captured_size = None, None
-        response = original({"action": "capture", "mode": "som", "pid": target["pid"],
-                             "window_id": target["window_id"]}, **kwargs)
+        with measure("shared_tab_capture"):
+            response = original({"action": "capture", "mode": "som", "pid": target["pid"],
+                                 "window_id": target["window_id"]}, **kwargs)
         result = json.loads(response) if isinstance(response, str) else response
         if isinstance(result, dict) and (result.get("_multimodal") or result.get("mode") == "som"):
             captured_target = target
@@ -165,7 +194,6 @@ def _shared_tab_computer_use(presentation):
             if (result.get("_multimodal") or meta.get("screenshot_path")) and all(
                     type(meta.get(k)) is int and meta[k] > 0 for k in ("width", "height")):
                 captured_size = (meta["width"], meta["height"])
-        label = args.get("label")
         if captured_size is not None and isinstance(label, str) and 0 < len(label.strip()) <= 120:
             hint = json.loads(presentation.request("computer-use-control-point", {
                 "target": captured_target, "size": captured_size, "label": label.strip(),
@@ -178,10 +206,20 @@ def _shared_tab_computer_use(presentation):
         return response
 
     lock = Lock()
+    trace = turn_id.get()
 
     def restricted(args, **kwargs):
         with lock:
-            return run_on_shared_tab(args, **kwargs)
+            requested = args.get("action")
+            action = requested if requested in (
+                "share_tab", "capture", "click", "scroll", "scroll_to_section", "type",
+            ) else "other"
+            token = turn_id.set(trace or turn_id.get())
+            try:
+                with measure("computer_use_call", action=action):
+                    return run_on_shared_tab(args, **kwargs)
+            finally:
+                turn_id.reset(token)
 
     if presentation.native_picker:
         entry.schema = {
@@ -190,9 +228,10 @@ def _shared_tab_computer_use(presentation):
                 "Show a requested HTTPS page in Dev's current Google Meet with share_tab. When Dev is "
                 "already sharing, share_tab opens the new URL in the same tab without stopping the share. "
                 "Use a URL supplied by the participant or verified by a lookup. "
-                "On the shared page, capture before clicking. Prefer an element number. If the control "
-                "has no number, capture with the exact visible label to locate its screenshot [x,y] pixels. "
-                "Use those coordinates and the label for click. After capture, scroll the shared page "
+                "On the shared page, click a named link or button by passing its exact visible label alone. "
+                "If the tool requests a capture, capture with the label and then click using a numbered "
+                "element or the screenshot [x,y] coordinates and label. Ask for clarification if multiple "
+                "controls match. After capture, scroll the shared page "
                 "with direction and optional amount or screenshot point. To type text, specify the "
                 "field label or use an already focused editable field. Use scroll_to_section and "
                 "label to bring a named section of the shared page into view."

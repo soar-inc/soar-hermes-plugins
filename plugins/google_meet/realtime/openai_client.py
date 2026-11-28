@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any, Callable, Optional
 
 from plugins.google_meet._jsonfile import say_queue_lock
@@ -36,13 +37,15 @@ class RealtimeSession:
     may run on different threads — a lock serializes WebSocket writes."""
 
     def __init__(self, api_key: str, model: str = "gpt-realtime", voice: str = "alloy",
-                 instructions: str = "", audio_sink_path: Optional[Path] = None, sample_rate: int = 24000) -> None:
+                 instructions: str = "", audio_sink_path: Optional[Path] = None, sample_rate: int = 24000,
+                 pcm_markers: SimpleQueue[tuple[int, str]] | None = None) -> None:
         self.api_key = api_key
         self.model = model
         self.voice = voice
         self.instructions = instructions
         self.audio_sink_path = Path(audio_sink_path) if audio_sink_path else None
         self.sample_rate = sample_rate
+        self._pcm_markers = pcm_markers
         self._ws: Any = None
         self._send_lock = threading.Lock()
         self._active_response_id: Optional[str] = None
@@ -111,7 +114,7 @@ class RealtimeSession:
             self._closed = True
         self._disconnect()
 
-    def speak(self, text: str, timeout: float = 30.0, *, timings: dict[str, int | None] | None = None) -> dict:
+    def speak(self, text: str, timeout: float = 30.0, *, timings: dict[str, int | str | None] | None = None) -> dict:
         """Reconnect and retry once if transport fails before any reply audio is written."""
         from websockets.exceptions import ConnectionClosed
 
@@ -141,7 +144,7 @@ class RealtimeSession:
                     self._active_response_id = None
                     self._cancel_sent = False
 
-    def _speak_once(self, text: str, timeout: float, timings: dict[str, int | None] | None) -> dict:
+    def _speak_once(self, text: str, timeout: float, timings: dict[str, int | str | None] | None) -> dict:
         """Send text and stream the reply to the file consumed by the audio bridge."""
         start = time.monotonic()
         self._send_json({"type": "conversation.item.create", "item": {
@@ -186,6 +189,9 @@ class RealtimeSession:
                 chunk = _decode_audio(frame.get("delta") or frame.get("audio") or "") if (
                     ftype == "response.output_audio.delta" and sink_fp is not None) else b""
                 if chunk:
+                    if timings is not None and bytes_written == 0 and self._pcm_markers is not None:
+                        if isinstance(trace := timings.get("turn_id"), str):
+                            self._pcm_markers.put((sink_fp.tell(), trace))
                     sink_fp.write(chunk)
                     sink_fp.flush()
                     if timings is not None and bytes_written == 0:
@@ -216,7 +222,7 @@ class RealtimeSession:
             self._ws.send(json.dumps(payload))
 
     def _recv_frame(self, deadline: float, timeout: float, *,
-                    timings: dict[str, int | None] | None = None) -> Optional[dict]:
+                    timings: dict[str, int | str | None] | None = None) -> Optional[dict]:
         """Next dict frame before *deadline* (monotonic), ``None`` once the peer closes.
         Non-dict / unparseable frames are skipped; TimeoutError past the deadline."""
         ws = self._ws
@@ -300,6 +306,7 @@ class RealtimeSpeaker:
                 continue
             # One entry per iteration: the queue may grow while we speak.
             head = entries[0]
+            dequeued_at = time.time_ns()
             text = (head.get("text") or "").strip()
             result = {"ok": True, "bytes_written": 0, "duration_ms": 0.0}
             text_ready, queued_at = head.get("text_ready_at_ns"), head.get("queued_at_ns")
@@ -307,9 +314,12 @@ class RealtimeSpeaker:
             if isinstance(text_ready, int) and isinstance(queued_at, int):
                 timings = {
                     "text_ready_at_ns": text_ready, "queued_at_ns": queued_at,
+                    "dequeued_at_ns": dequeued_at,
                     "realtime_sent_at_ns": None, "response_created_at_ns": None,
                     "first_audio_frame_received_at_ns": None, "first_pcm_at_ns": None,
                 }
+                if trace := head.get("turn_id"):
+                    timings["turn_id"] = trace
             if text:
                 try:
                     result = self.session.speak(text, **({"timings": timings} if timings is not None else {}))

@@ -230,8 +230,11 @@ def enqueue_say(text: str) -> dict[str, Any]:
             "queue_path": str(queue_path)}
 
 
-def append_say(queue_path: Path, text: str, *, text_ready_at_ns: int | None = None) -> str:
+def append_say(queue_path: Path, text: str, *, text_ready_at_ns: int | None = None,
+               trace_id: str | None = None) -> str:
     entry = {"id": uuid.uuid4().hex[:12], "text": text}
+    if trace_id is not None:
+        entry["turn_id"] = trace_id
     with say_queue_lock(queue_path), queue_path.open("a", encoding="utf-8") as queue:
         if text_ready_at_ns is not None:
             entry.update(text_ready_at_ns=text_ready_at_ns, queued_at_ns=time.time_ns())
