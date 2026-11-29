@@ -26,7 +26,8 @@ MEET = re.compile(r"https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}/?")
 SOAR_CHAT = re.compile(r"/chat/[A-Za-z0-9_-]{1,128}/?")
 START_GRACE = timedelta(minutes=5)
 CHAT_TITLE_ZONE = ZoneInfo("Asia/Kolkata")
-CLI = [str(Path.home() / ".local/bin/hermes"), "-p", "long-horizon"]
+PROFILE = "long-horizon"
+CLI = [str(Path.home() / ".local/bin/hermes"), "-p", PROFILE]
 
 
 def say(message):
@@ -148,6 +149,31 @@ def meet_command(plugin, *args):
     return result
 
 
+def google_voice_share_ready():
+    """Prepare the profile's Bot Screen before a scheduled Google Meet join."""
+    try:
+        launch = subprocess.run([CLI[0], "--print-runtime-command"], capture_output=True,
+                                text=True, timeout=10, check=True)
+        command = json.loads(launch.stdout)
+        index = command.index("-c") + 1
+        bootstrap, marker, _ = command[index].rpartition("; runpy.run_module(")
+        if not marker:
+            return False
+        command[index] = bootstrap + "\n" + """
+from tools.bot_desktop import runtime
+from plugins.google_meet.presentation import bot_screen_env
+
+if not runtime.status().running:
+    runtime.start()
+bot_screen_env(dict(os.environ))
+"""
+        env = {**os.environ, "HERMES_HOME": str(Path.home() / ".hermes/profiles" / PROFILE)}
+        result = subprocess.run(command, env=env, capture_output=True, timeout=25, check=False)
+        return result.returncode == 0
+    except (OSError, ValueError, AttributeError, IndexError, subprocess.SubprocessError):
+        return False
+
+
 def calendar_chat_title(summary, start):
     name = " ".join(summary.split()) if isinstance(summary, str) else ""
     date = start.astimezone(CHAT_TITLE_ZONE)
@@ -218,6 +244,12 @@ def join_due(calendar, db, now, *, flowmind_chat=False):
         chat_args = []
         if flowmind_chat:
             chat_args = ["--wake-session", flowmind_chat_session(event_id, calendar_chat_title(summary, start), db)]
+        voice_args = []
+        if plugin == "meet":
+            if google_voice_share_ready():
+                voice_args = ["--voice-share"]
+            else:
+                say(f"Bot Screen unavailable for {start.isoformat()}. Joining Google Meet with audio only.")
         remaining = (end - datetime.now(timezone.utc)).total_seconds()
         if remaining <= 0:
             continue
@@ -229,13 +261,16 @@ def join_due(calendar, db, now, *, flowmind_chat=False):
             timing_args = ["--until", str(math.ceil(end_timestamp)), "--start-call"]
         else:
             timing_args = ["--duration", f"{math.ceil(remaining)}s"]
-        result = meet_command(plugin, "join", link, "--mode", "realtime", "--wake", *timing_args, *chat_args)
+        result = meet_command(plugin, "join", link, "--mode", "realtime", "--wake",
+                              *timing_args, *chat_args, *voice_args)
         if not result.get("ok"):
             db.execute("DELETE FROM joined_occurrences WHERE event_id = ? AND starts_at = ?", occurrence)
             db.commit()
             detail = result.get("error") or result.get("reason") or "join rejected"
             raise RuntimeError(f"Hermes declined the scheduled {plugin} join: {detail}")
         say(f"Started meeting scheduled for {start.isoformat()} with bot PID {result.get('pid')}.")
+        if voice_args:
+            say("Scheduled Google Meet launched with --voice-share.")
         return
 
 
