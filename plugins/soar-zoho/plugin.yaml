@@ -1,0 +1,7 @@
+name: soar-zoho
+version: 1.0.0
+description: "Soar team gateway: Zoho sign-in (OIDC, accounts.zoho.sa) limited to Soar email domains, with a profile created for each person at first sign-in. Wraps the bundled self-hosted OIDC provider."
+author: Soar
+kind: backend
+requires_env:
+  - SOAR_ZOHO_CLIENT_ID

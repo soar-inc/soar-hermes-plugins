@@ -1,0 +1,13 @@
+{
+  "domains": [
+    "soar.inc",
+    "soar.sa"
+  ],
+  "everyone_in_domains": true,
+  "auto_profiles": true,
+  "people": {
+    "chris.demetriad": "chris",
+    "ahmed.adly": "ahmed",
+    "praveen.raj": "praveen"
+  }
+}
