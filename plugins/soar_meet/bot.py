@@ -2,12 +2,15 @@
 
 import argparse
 import contextlib
+import json
 import os
 import signal
+import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from playwright.sync_api import Error as PlaywrightError
 
@@ -20,6 +23,29 @@ from utils import atomic_json_write
 from .session import ORIGIN, identity, meeting_url, read_json, workspace
 
 _FIRST_PARTICIPANT_WAIT_S = 10 * 60
+_CALL_CONTROL_GRACE_S = 5
+_CALL_PRESENCE_POLL_S = 2
+
+
+# Soar's auto-PiP action moves the call to a floating window without captions.
+# Keep the bot's call inline while Chrome focuses the tab it is about to share.
+_KEEP_CAPTIONS_INLINE = r"""
+(config) => {
+    if (window !== window.top || location.origin !== config.origin
+        || location.pathname.replace(/\/$/, '') !== config.path) return;
+    const media = navigator.mediaSession;
+    if (!media || typeof media.setActionHandler !== 'function') return;
+    const setActionHandler = media.setActionHandler.bind(media);
+    media.setActionHandler = (action, handler) => {
+        if (action === 'enterpictureinpicture' && handler) {
+            window.__hermesSoarAutoPipBlocked += 1;
+            return;
+        }
+        return setActionHandler(action, handler);
+    };
+    window.__hermesSoarAutoPipBlocked = 0;
+}
+"""
 
 
 # Match the original English caption rows from CaptionStrip. Translated rows are
@@ -29,7 +55,8 @@ _CAPTIONS = """
     if (!window.__hermesSoarRows) window.__hermesSoarRows = { next: 0, seen: new WeakMap() };
     const state = window.__hermesSoarRows;
     const log = document.querySelector('section[aria-label="Live captions"] [role="log"]');
-    if (!log) return { open: false, entries: [] };
+    const autoPipBlocked = window.__hermesSoarAutoPipBlocked ?? null;
+    if (!log) return { open: false, entries: [], autoPipBlocked };
     const entries = [];
     for (const row of log.querySelectorAll(':scope > p[lang]')) {
         const parts = row.querySelectorAll(':scope > bdi');
@@ -44,7 +71,7 @@ _CAPTIONS = """
         state.seen.set(row, { row: number, speaker, text });
         entries.push({ row: number, speaker, text, previous: sameSpeaker ? previous.text : '' });
     }
-    return { open: true, entries };
+    return { open: true, entries, autoPipBlocked };
 }
 """
 
@@ -152,41 +179,84 @@ def _wait_for_call(page, url, state, stop, *, until=None, start_call=False):
     return False, None
 
 
+def _active_call(page, conversation_id):
+    result = _get_comms(page, "calls/active", timeout=2_000)
+    calls = result.get("calls") if isinstance(result, dict) else None
+    if not isinstance(calls, list):
+        raise ValueError("Soar Meet did not return the active call list.")
+    return next((call for call in calls if isinstance(call, dict)
+                 and call.get("conversationId") == conversation_id), None)
+
+
 def _call_occupancy(page, conversation_id):
     try:
-        result = _get_comms(page, "calls/active", timeout=2_000)
+        call = _active_call(page, conversation_id)
     except (PlaywrightError, ValueError):
         return None, None
-    calls = result.get("calls") if isinstance(result, dict) else None
-    if isinstance(calls, list):
-        for call in calls:
-            if isinstance(call, dict) and call.get("conversationId") == conversation_id:
-                return call.get("callId"), call.get("participants")
-    return None, None
+    return (call.get("callId"), call.get("participants")) if call else (None, None)
 
 
-def _drain(page, state, realtime, wake, stop, *, conversation_id, wake_session=None, until=None,
-           first_participant_deadline=None):
+def _call_connection(page, conversation_id, expected_call_id, participant_id):
+    """Check Dev's membership in the same call against the live media roster."""
+    try:
+        call = _active_call(page, conversation_id)
+        if call is None:
+            return "call_ended", expected_call_id
+        call_id = call.get("callId")
+        if not isinstance(call_id, str) or not call_id:
+            return "unverified", expected_call_id
+        if expected_call_id is not None and call_id != expected_call_id:
+            return "call_replaced", expected_call_id
+        path = f"conversations/{quote(conversation_id, safe='')}/calls/{quote(call_id, safe='')}/participants"
+        roster = _get_comms(page, path, timeout=2_000)
+    except (PlaywrightError, ValueError):
+        return "unverified", expected_call_id
+    if not isinstance(roster, dict) or roster.get("callId") != call_id:
+        return "unverified", expected_call_id
+    participants = roster.get("participants")
+    # An empty roster can also mean that the media server couldn't enumerate it.
+    if not isinstance(participants, list) or not participants or not all(isinstance(p, str) for p in participants):
+        return "unverified", expected_call_id
+    return ("connected" if participant_id in participants else "participant_absent"), call_id
+
+
+def _log_call_presence(event, state, **details):
+    record = {"event": event, "presentation": getattr(state, "presentation_state", None), **details}
+    print("SOAR_MEET_CALL_PRESENCE " + json.dumps(record), file=sys.stderr, flush=True)
+
+
+def _drain(page, state, realtime, wake, stop, *, conversation_id, participant_id, wake_session=None, until=None,
+           first_participant_deadline=None, presentation=None, on_prompt=None, queue_ready=None):
     listener = None
     if wake:
         listener = CaptionWake(
-            wake, state.out_dir, wake_name="Dev", wake_aliases=("Horizon",), wake_session=wake_session,
+            wake, state.out_dir, wake_name="Dev", wake_standalone="Hey", wake_session=wake_session,
+            on_prompt=on_prompt, on_reply_queued=queue_ready.set if queue_ready is not None else None,
+            can_queue_reply=lambda: state.in_call and not stop["stop"],
         )
-    state.set(wake_enabled=listener is not None)
-    last_seen_in_call = time.monotonic()
+    state.set(wake_enabled=listener is not None, wake_session_id=wake_session)
+    control_missing_since = None
+    next_presence_check = 0.0
+    previous_presence = None
+    absent_checks = 0
     next_toggle = 0.0
     next_occupancy_check = 0.0
     current_call_id = None
     had_company = False
     alone_since = None
     primed = False
+    previous_caption_surface = None
     while not stop["stop"] and not page.is_closed():
         if until is not None and time.time() >= until:
             state.set(leave_reason="scheduled_end")
             return
         now = time.monotonic()
         if _button(page, "Leave call").is_visible():
-            last_seen_in_call = now
+            if control_missing_since is not None:
+                _log_call_presence("leave_control_visible", state, call_id=current_call_id,
+                                   hidden_seconds=round(now - control_missing_since, 2))
+                control_missing_since = previous_presence = None
+                absent_checks = 0
             if now >= next_occupancy_check:
                 call_id, participants = _call_occupancy(page, conversation_id)
                 checked_at = time.monotonic()
@@ -215,11 +285,38 @@ def _drain(page, state, realtime, wake, stop, *, conversation_id, wake_session=N
                     alone_since = None
         else:
             alone_since = None
-            if now - last_seen_in_call > 5:
-                state.set(leave_reason="call_ended")
-                return
+            if control_missing_since is None:
+                control_missing_since = now
+                next_presence_check = now + _CALL_CONTROL_GRACE_S
+                _log_call_presence("leave_control_hidden", state, call_id=current_call_id)
+            if now >= next_presence_check:
+                presence, call_id = _call_connection(page, conversation_id, current_call_id, participant_id)
+                next_presence_check = time.monotonic() + _CALL_PRESENCE_POLL_S
+                if current_call_id is None and call_id is not None:
+                    current_call_id = call_id
+                if presence in ("connected", "unverified"):
+                    absent_checks = 0
+                else:
+                    absent_checks += 1
+                if presence != previous_presence or absent_checks:
+                    _log_call_presence("roster_check", state, call_id=current_call_id, result=presence,
+                                       consecutive_absent=absent_checks)
+                previous_presence = presence
+                if absent_checks >= 2:
+                    _log_call_presence("disconnect_confirmed", state, call_id=current_call_id, result=presence)
+                    state.set(leave_reason="call_ended")
+                    return
         batch = page.evaluate(_CAPTIONS)
+        caption_surface = (batch["open"], getattr(state, "presentation_state", None), batch.get("autoPipBlocked"))
+        if caption_surface != previous_caption_surface:
+            print("SOAR_MEET_CAPTIONS " + json.dumps({
+                "event": "caption_surface", "open": caption_surface[0],
+                "presentation": caption_surface[1], "auto_pip_registrations_blocked": caption_surface[2],
+            }), file=sys.stderr, flush=True)
+            previous_caption_surface = caption_surface
         if not batch["open"]:
+            if state.captioning:
+                state.set(captioning=False)
             primed = False
             if now >= next_toggle:
                 next_toggle = now + 2
@@ -228,13 +325,20 @@ def _drain(page, state, realtime, wake, stop, *, conversation_id, wake_session=N
         else:
             if not state.captioning:
                 state.set(captioning=True)
-            for entry in batch["entries"] if primed else ():
+            entries = batch["entries"] if primed else ()
+            if entries and caption_surface[1] in ("presenting", "verifying-presentation"):
+                print("SOAR_MEET_CAPTIONS " + json.dumps({
+                    "event": "captions_received", "presentation": caption_surface[1], "count": len(entries),
+                }), file=sys.stderr, flush=True)
+            for entry in entries:
                 state.record_caption(entry["speaker"], " ".join(entry["text"].split()))
                 if listener:
-                    listener.observe(entry, now)
+                    listener.observe(entry, time.monotonic())
             primed = True
-        if listener:
-            listener.poll(state, now)
+        if listener and batch["open"] and listener.poll(state, time.monotonic()):
+            stop["stop"] = True
+            state.set(leave_reason="voice_requested")
+            return
         session = realtime.get("session")
         if session:
             pump = realtime.get("pcm_pump")
@@ -244,28 +348,72 @@ def _drain(page, state, realtime, wake, stop, *, conversation_id, wake_session=N
                 return
             if session.audio_bytes_out != state.audio_bytes_out:
                 state.set(audio_bytes_out=session.audio_bytes_out, last_audio_out_at=session.last_audio_out_at)
-        page.wait_for_timeout(350)
+        if presentation is not None:
+            presentation.poll()
+        next_iteration = now + 0.25
+        if listener and batch["open"]:
+            settle_deadline = listener.next_settle_deadline()
+            if settle_deadline is not None:
+                next_iteration = min(next_iteration, settle_deadline)
+        page.wait_for_timeout(max(1, (next_iteration - time.monotonic()) * 1000))
+
+
+def _voice_share_context(playwright, url, saved, stack):
+    from plugins.google_meet.chrome_profile import meet_chrome_profile
+    from plugins.google_meet.presentation import capture_browser_config
+
+    profile = stack.enter_context(meet_chrome_profile())
+    context = playwright.chromium.launch_persistent_context(
+        profile, channel="chromium", executable_path=chromium_executable(), headless=False,
+        args=["--mute-audio", "--start-maximized"], ignore_default_args=["--disable-infobars"],
+        locale="en-US", no_viewport=True, service_workers="block",
+    )
+    stack.callback(context.close)
+    # Preserve the shared browser's site logins. Only seed the saved Soar host cookies.
+    try:
+        current = identity(context)
+    except ValueError:
+        current = {}
+    if current.get("id") != saved["user"]["id"]:
+        host = urlsplit(ORIGIN).hostname
+        cookies = [cookie for cookie in saved["storage_state"].get("cookies", [])
+                   if cookie.get("domain") == host]
+        if cookies:
+            context.add_cookies(cookies)
+    key, guard = capture_browser_config(url, native_picker=True)
+    context.add_init_script(guard)
+    caption_layout = {"origin": ORIGIN, "path": urlsplit(url).path.rstrip("/")}
+    context.add_init_script(f"({_KEEP_CAPTIONS_INLINE})({json.dumps(caption_layout)})")
+    page = context.pages[0] if context.pages else context.new_page()
+    return context, page, key
 
 
 def _connect_browser(playwright, args, url, rt, state, stop):
     saved = read_json(workspace() / "auth.json")
+    voice_share = getattr(args, "voice_share", False)
     chromium_args = ["--mute-audio", "--use-fake-ui-for-media-stream"]
     if args.mode == "transcribe":
         chromium_args.append("--use-fake-device-for-media-stream")
-    browser = playwright.chromium.launch(
-        channel="chromium", executable_path=chromium_executable(), headless=not args.headed,
-        args=chromium_args,
-    )
-    try:
-        context = browser.new_context(
-            storage_state=saved["storage_state"], locale="en-US", viewport={"width": 1440, "height": 900},
-        )
+    with contextlib.ExitStack() as stack:
+        capture_key = None
+        if voice_share:
+            context, page, capture_key = _voice_share_context(playwright, url, saved, stack)
+        else:
+            browser = playwright.chromium.launch(
+                channel="chromium", executable_path=chromium_executable(), headless=not args.headed,
+                args=chromium_args,
+            )
+            stack.callback(browser.close)
+            context = browser.new_context(
+                storage_state=saved["storage_state"], locale="en-US", viewport={"width": 1440, "height": 900},
+            )
         context.grant_permissions(["microphone"], origin=ORIGIN)
         user = identity(context)
         if user["id"] != saved["user"]["id"]:
             raise ValueError("The saved Soar account changed. Run soar-meet auth as the bot.")
         state.set(signed_in_as=user["name"])
-        page = context.new_page()
+        if not voice_share:
+            page = context.new_page()
         page.goto(url, wait_until="domcontentloaded", timeout=30_000)
         state.set(join_attempted_at=time.time())
         connected, started_at = _wait_for_call(page, url, state, stop, until=args.until, start_call=args.start_call)
@@ -274,27 +422,42 @@ def _connect_browser(playwright, args, url, rt, state, stop):
         first_participant_deadline = (
             started_at + _FIRST_PARTICIPANT_WAIT_S if args.until is not None and started_at is not None else None
         )
+        presentation = agent_turn = queue_ready = None
         try:
             _click_if_visible(page, "Turn camera off")
             if args.mode == "realtime":
                 _click_if_visible(page, "Unmute microphone")
                 _button(page, "Mute microphone").wait_for(state="visible", timeout=10_000)
                 state.set(mic_state="unmuted")
-                _start_realtime_speaker(rt, _realtime_config(state.out_dir), stop, state)
+                queue_ready = threading.Event()
+                _start_realtime_speaker(rt, _realtime_config(state.out_dir), stop, state, queue_ready=queue_ready)
                 if not state.realtime_ready:
                     return
+                if voice_share:
+                    from .presentation import SoarAgentTurn, SoarPresentation
+
+                    presentation = SoarPresentation(page, state, capture_key=capture_key, native_picker=True)
+                    agent_turn = SoarAgentTurn(presentation, args.wake_session)
+                    state.set(presentation_state="idle")
+                    threading.Thread(target=agent_turn.warm_up, name="soar-meet-warm-up", daemon=True).start()
             else:
                 _click_if_visible(page, "Mute microphone")
                 state.set(mic_state="muted")
             conversation_id = urlsplit(url).path.rsplit("/", 1)[-1]
             _drain(page, state, rt, user["name"] if args.wake else None, stop,
-                   conversation_id=conversation_id, wake_session=args.wake_session, until=args.until,
-                   first_participant_deadline=first_participant_deadline)
+                   conversation_id=conversation_id, participant_id=user["id"],
+                   wake_session=args.wake_session, until=args.until,
+                   first_participant_deadline=first_participant_deadline,
+                   presentation=presentation, on_prompt=agent_turn, queue_ready=queue_ready)
         finally:
+            if presentation is not None:
+                with contextlib.suppress(Exception):
+                    presentation.close()
+            if agent_turn is not None:
+                with contextlib.suppress(Exception):
+                    agent_turn.close()
             with contextlib.suppress(Exception):
                 _click_if_visible(page, "Leave call")
-    finally:
-        browser.close()
 
 
 def _realtime_config(out_dir):
@@ -315,10 +478,13 @@ def main():
     parser.add_argument("mode", choices=("transcribe", "realtime"))
     parser.add_argument("--headed", action="store_true")
     parser.add_argument("--wake", action="store_true")
+    parser.add_argument("--voice-share", action="store_true")
     parser.add_argument("--wake-session")
     parser.add_argument("--until", type=int)
     parser.add_argument("--start-call", action="store_true")
     args = parser.parse_args()
+    if args.voice_share and (args.mode != "realtime" or not args.wake):
+        parser.error("--voice-share requires realtime and --wake")
     url = meeting_url(args.url)
     state = _SoarState(args.out_dir, args.out_dir.name, url)
     stop = {"stop": False}

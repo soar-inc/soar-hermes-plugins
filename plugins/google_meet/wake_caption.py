@@ -60,17 +60,19 @@ def _answer(question: str) -> str:
 class CaptionWake:
     def __init__(self, bot_name: str, out_dir: Path, *, wake_session: str | None = None,
                  wake_name: str | None = None, wake_aliases: tuple[str, ...] = (),
+                 wake_standalone: str | None = None,
                  on_prompt: Callable[[str], str] | None = None,
                  on_reply_queued: Callable[[], None] | None = None,
                  can_queue_reply: Callable[[], bool] | None = None) -> None:
         word = wake_name
-        standalone = None
+        standalone = wake_standalone
         if word is None:
             from hermes_cli.config import load_config_readonly
 
             options = load_config_readonly().get("plugins", {}).get("entries", {}).get("google_meet", {})
             word = options.get("wake_word", "Horizon")
-            standalone = options.get("wake_standalone")
+            if standalone is None:
+                standalone = options.get("wake_standalone")
             aliases = options.get("wake_aliases", [])
             if isinstance(aliases, list):
                 wake_aliases = (*wake_aliases, *aliases)

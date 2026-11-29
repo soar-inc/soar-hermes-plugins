@@ -26,9 +26,11 @@ def register_cli(parser):
     join = commands.add_parser("join")
     join.add_argument("url")
     join.add_argument("--mode", choices=("transcribe", "realtime"), default="transcribe")
-    join.add_argument("--wake", action="store_true", help='Answer questions addressed to "Hey Dev" or "Hey Horizon".')
+    join.add_argument("--wake", action="store_true", help='Answer questions that start with "Hey" or are addressed to "Hey Dev".')
     join.add_argument("--headed", action="store_true")
-    join.add_argument("--wake-session", help="Reuse a dedicated Hermes chat with read-only FlowMind tools.")
+    join.add_argument("--voice-share", action="store_true",
+                      help="Present and interact with approved tabs on the local Bot Screen (requires realtime and wake).")
+    join.add_argument("--wake-session", help="Reuse a dedicated Hermes chat with the profile's configured FlowMind tools.")
     join.add_argument("--until", type=int, metavar="UNIX_TIMESTAMP",
                       help="Leave the scheduled call by this time.")
     join.add_argument("--start-call", action="store_true",
@@ -120,6 +122,9 @@ def _join(args):
     url = meeting_url(args.url)
     if args.wake and args.mode != "realtime":
         raise ValueError("--wake requires --mode realtime.")
+    voice_share = getattr(args, "voice_share", False)
+    if voice_share and (args.mode != "realtime" or not args.wake):
+        raise ValueError("--voice-share requires --mode realtime and --wake.")
     if args.wake_session:
         if not args.wake:
             raise ValueError("--wake-session requires --wake.")
@@ -135,6 +140,20 @@ def _join(args):
     if args.until is not None:
         _check_scheduled_join(auth_path, args.mode)
     env = os.environ.copy()
+    if voice_share:
+        from hermes_constants import get_hermes_home
+        from plugins.google_meet.chrome_profile import meet_chrome_profile
+        from plugins.google_meet.presentation import bot_screen_env
+        from plugins.google_meet.voice_tools import uses_computer_use_picker
+
+        profile_home = Path(get_hermes_home())
+        if not uses_computer_use_picker(profile_home):
+            raise ValueError("--voice-share is available in the long-horizon profile.")
+        env = bot_screen_env(env)
+        env["HERMES_HOME"] = str(profile_home)
+        # Fail before starting a call if Google Meet or auth already owns Chrome.
+        with meet_chrome_profile():
+            pass
     if args.mode == "realtime":
         key = get_secret("HERMES_MEET_REALTIME_KEY") or get_secret("OPENAI_API_KEY")
         if not key:
@@ -149,6 +168,8 @@ def _join(args):
         command = [sys.executable, "-P", "-m", _MODULE, str(out), url, args.mode]
         if args.headed:
             command.append("--headed")
+        if voice_share:
+            command.append("--voice-share")
         if args.wake:
             command.append("--wake")
         if args.wake_session:
