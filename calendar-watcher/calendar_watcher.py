@@ -149,8 +149,8 @@ def meet_command(plugin, *args):
     return result
 
 
-def google_voice_share_ready():
-    """Prepare the profile's Bot Screen before a scheduled Google Meet join."""
+def voice_share_ready():
+    """Prepare the profile's Bot Screen before a scheduled meeting join."""
     try:
         launch = subprocess.run([CLI[0], "--print-runtime-command"], capture_output=True,
                                 text=True, timeout=10, check=True)
@@ -244,12 +244,10 @@ def join_due(calendar, db, now, *, flowmind_chat=False):
         chat_args = []
         if flowmind_chat:
             chat_args = ["--wake-session", flowmind_chat_session(event_id, calendar_chat_title(summary, start), db)]
-        voice_args = []
-        if plugin == "meet":
-            if google_voice_share_ready():
-                voice_args = ["--voice-share"]
-            else:
-                say(f"Bot Screen unavailable for {start.isoformat()}. Joining Google Meet with audio only.")
+        platform = "Soar Meet" if plugin == "soar-meet" else "Google Meet"
+        voice_args = ["--voice-share"] if voice_share_ready() else []
+        if not voice_args:
+            say(f"Bot Screen unavailable for {start.isoformat()}. Joining {platform} with audio only.")
         remaining = (end - datetime.now(timezone.utc)).total_seconds()
         if remaining <= 0:
             continue
@@ -270,7 +268,7 @@ def join_due(calendar, db, now, *, flowmind_chat=False):
             raise RuntimeError(f"Hermes declined the scheduled {plugin} join: {detail}")
         say(f"Started meeting scheduled for {start.isoformat()} with bot PID {result.get('pid')}.")
         if voice_args:
-            say("Scheduled Google Meet launched with --voice-share.")
+            say(f"Scheduled {platform} launched with --voice-share.")
         return
 
 
