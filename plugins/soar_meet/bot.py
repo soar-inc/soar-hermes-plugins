@@ -230,7 +230,7 @@ def _drain(page, state, realtime, wake, stop, *, conversation_id, participant_id
     listener = None
     if wake:
         listener = CaptionWake(
-            wake, state.out_dir, wake_name="Dev", wake_standalone="Hey", wake_session=wake_session,
+            wake, state.out_dir, wake_name="Dev", wake_session=wake_session,
             on_prompt=on_prompt, on_reply_queued=queue_ready.set if queue_ready is not None else None,
             can_queue_reply=lambda: state.in_call and not stop["stop"],
         )

@@ -26,7 +26,7 @@ def register_cli(parser):
     join = commands.add_parser("join")
     join.add_argument("url")
     join.add_argument("--mode", choices=("transcribe", "realtime"), default="transcribe")
-    join.add_argument("--wake", action="store_true", help='Answer questions that start with "Hey" or are addressed to "Hey Dev".')
+    join.add_argument("--wake", action="store_true", help='Answer questions addressed to "Hey Dev".')
     join.add_argument("--headed", action="store_true")
     join.add_argument("--voice-share", action="store_true",
                       help="Present and interact with approved tabs on the local Bot Screen (requires realtime and wake).")
