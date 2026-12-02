@@ -1,0 +1,6 @@
+name: apple_watch
+version: 0.1.0
+kind: standalone
+description: Private Apple Watch voice interface for the long-horizon profile.
+platforms:
+  - linux
