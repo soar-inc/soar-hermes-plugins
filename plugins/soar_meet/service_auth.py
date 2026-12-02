@@ -17,6 +17,18 @@ class ServiceAuthError(RuntimeError):
     """Safe to include in bot status without disclosing the credential."""
 
 
+class ServiceAuthUnavailable(ServiceAuthError):
+    """A temporary service or transport failure."""
+
+
+def _check_status(response, expected_status, action):
+    status = response.status
+    if status == expected_status:
+        return
+    error = ServiceAuthUnavailable if status in (408, 429) or 500 <= status < 600 else ServiceAuthError
+    raise error(f"{action} failed (HTTP {status}).")
+
+
 def _secret_url(value, *, scheme, path):
     try:
         parsed = urlsplit(value)
@@ -50,7 +62,7 @@ def _post(request, endpoint, action, **kwargs):
         return request.post(endpoint, timeout=_TIMEOUT_MS, max_redirects=0, **kwargs)
     except Exception:
         # Playwright transport diagnostics can include the outgoing headers.
-        raise ServiceAuthError(f"{action} could not be reached.") from None
+        raise ServiceAuthUnavailable(f"{action} could not be reached.") from None
 
 
 def _session_cookie(response, action):
@@ -71,8 +83,7 @@ class ServiceClient:
                          headers={"Authorization": f"Basic {basic}"},
                          form={"grant_type": "client_credentials"})
         try:
-            if response.status != 200:
-                raise ServiceAuthError(f"Soar ID refused the service credential (HTTP {response.status}).")
+            _check_status(response, 200, "Soar ID token exchange")
             payload = _json(response, "Soar ID")
             token, ttl = payload.get("access_token"), payload.get("expires_in")
             token_type = payload.get("token_type")
@@ -88,8 +99,7 @@ class ServiceClient:
         token, ttl = self.token(request)
         response = _post(request, endpoint, action, headers={"Authorization": f"Bearer {token}"})
         try:
-            if response.status != expected_status:
-                raise ServiceAuthError(f"{action} failed (HTTP {response.status}).")
+            _check_status(response, expected_status, action)
             _session_cookie(response, action)
             if expected_status == 204:
                 return ttl

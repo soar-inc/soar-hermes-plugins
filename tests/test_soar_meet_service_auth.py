@@ -31,6 +31,7 @@ with patch.dict(sys.modules, {
     ),
     "plugins.google_meet.wake_caption": hermes_module("plugins.google_meet.wake_caption", CaptionWake=Mock()),
 }):
+    from plugins.google_meet import presentation as shared_presentation
     from plugins.soar_meet import bot, invite_listener, presentation, service_auth
 
 
@@ -92,6 +93,18 @@ class ServiceAuthTests(unittest.TestCase):
         self.assertNotIn("secret", str(error.exception))
         self.assertNotIn("secret", repr(client))
         request.post.assert_called_once()
+
+    def test_temporary_http_failures_are_distinct_from_rejected_credentials(self):
+        client = service_auth.ServiceClient(TOKEN_URL, "dev", "secret")
+        for status in (401, 403, 408, 429, 502, 503):
+            with self.subTest(status=status):
+                request = Mock()
+                refused = response(status)
+                request.post.return_value = refused
+                with self.assertRaises(service_auth.ServiceAuthError) as failure:
+                    client.open_flowmind(request)
+                self.assertEqual(isinstance(failure.exception, service_auth.ServiceAuthUnavailable), status >= 408)
+                refused.dispose.assert_called_once()
 
     def test_cold_invite_listener_bootstraps_a_separate_session(self):
         playwright = Mock()
@@ -207,11 +220,32 @@ class ServiceAuthTests(unittest.TestCase):
             self.assertTrue(state.rejoining)
             self.assertEqual(options.expected_call_id, "original-call")
             self.assertFalse(options.start_call)
+            if len(calls) == 2:
+                raise bot._RejoinTimedOut
 
-        with patch.object(bot, "_connect_browser", side_effect=connect), patch.object(bot, "_REJOIN_DELAYS", (0,)):
+        with patch.object(bot, "_connect_browser", side_effect=connect), patch.object(bot, "_REJOIN_DELAYS", (0, 0)):
             bot._run_browser(Mock(), args, "https://meet.soar.inc/chat/room?join=1", state, stop)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(state.rejoin_attempts, 1)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(state.rejoin_attempts, 2)
+
+    def test_rejoin_timeout_rechecks_original_call_before_retry(self):
+        for active in (True, False):
+            with self.subTest(active=active):
+                page, state = Mock(), Mock(rejoining=True)
+                with patch.object(bot, "_get_comms", return_value=[{"id": "room"}]), patch.object(
+                    bot, "_ring_answer"
+                ), patch.object(bot, "active_call", return_value=active) as original, patch.object(
+                    bot.time, "monotonic", side_effect=[0, 15]
+                ):
+                    args = (page, "https://meet.soar.inc/chat/room", state, {"stop": False})
+                    if active:
+                        with self.assertRaises(bot._RejoinTimedOut):
+                            bot._wait_for_call(*args, expected_call="original-call")
+                        state.set.assert_not_called()
+                    else:
+                        self.assertEqual(bot._wait_for_call(*args, expected_call="original-call"), (False, None))
+                        state.set.assert_called_once_with(leave_reason="call_ended")
+                original.assert_called_once_with(page.request, "room", "original-call")
 
     def test_intentional_leave_does_not_trigger_browser_recovery(self):
         page = Mock()
@@ -338,6 +372,52 @@ class ServiceAuthTests(unittest.TestCase):
             self.assertEqual(obj._load_page(tab, DASHBOARD), DASHBOARD)
         self.assertEqual([step.args[:2] for step in load.call_args_list], [(tab, DASHBOARD)] * 2)
         obj._flowmind_client.open_flowmind.assert_called_once()
+
+    def test_flowmind_retries_temporary_exchange_and_page_failures(self):
+        obj = presentation.SoarPresentation(Mock(), Mock(), capture_key="key", flowmind_client=Mock())
+        obj._flowmind_client.open_flowmind.side_effect = [service_auth.ServiceAuthUnavailable("HTTP 503"), 300]
+        tab = object()
+        with patch.object(presentation.time, "sleep"), patch.object(
+            presentation.Presentation, "_load_page",
+            side_effect=[presentation.PresentationPageUnavailable("HTTP 502"), DASHBOARD],
+        ) as load:
+            self.assertEqual(obj._load_page(tab, DASHBOARD), DASHBOARD)
+        self.assertEqual(obj._flowmind_client.open_flowmind.call_count, 2)
+        self.assertEqual([step.args[:2] for step in load.call_args_list], [(tab, DASHBOARD)] * 2)
+
+    def test_transient_browser_navigation_failures_are_reported_as_unavailable(self):
+        route = Mock()
+        route.request.url = DASHBOARD
+        route.fetch.side_effect = OSError("connection reset")
+        errors = []
+        with patch.dict(sys.modules, {
+            "tools.browser_url_policy": hermes_module("tools.browser_url_policy", url_blocked=lambda _url: False),
+        }), patch.object(shared_presentation, "_presentation_url", side_effect=lambda url: url):
+            shared_presentation._page_route(route, navigation_errors=errors)
+        route.abort.assert_called_once()
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], presentation.PresentationPageUnavailable)
+
+    def test_service_mode_does_not_prompt_for_browser_sign_in(self):
+        cases = (
+            (service_auth.ServiceAuthUnavailable("HTTP 503"), None, 2, "temporarily unavailable"),
+            (service_auth.ServiceAuthError("HTTP 403"), None, 1, "administrator attention"),
+            (None, presentation.PresentationSignInRequired("login redirect"), 1, "couldn't establish"),
+            (None, presentation.PresentationPageUnavailable("HTTP 503"), 1, "temporarily unavailable"),
+        )
+        for auth_error, page_error, requests, message in cases:
+            with self.subTest(message=message):
+                client = Mock()
+                client.open_flowmind.side_effect = auth_error
+                client.open_flowmind.return_value = 300
+                obj = presentation.SoarPresentation(Mock(), Mock(), capture_key="key", flowmind_client=client)
+                with patch.object(presentation.time, "sleep"), patch.object(
+                    presentation.Presentation, "_load_page", side_effect=page_error,
+                ):
+                    with self.assertRaisesRegex(presentation.PresentationError, message) as failure:
+                        obj._load_page(Mock(), DASHBOARD)
+                self.assertNotIsInstance(failure.exception, presentation.PresentationSignInRequired)
+                self.assertEqual(client.open_flowmind.call_count, requests)
 
 
 if __name__ == "__main__":

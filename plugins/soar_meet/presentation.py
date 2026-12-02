@@ -5,10 +5,11 @@ import time
 
 from plugins.google_meet.agent_turn import MeetAgentTurn
 from plugins.google_meet.presentation import (
-    Presentation, PresentationError, PresentationSignInRequired, _TAG_DASHBOARD, _is_flowmind_origin, _unique_visible,
+    Presentation, PresentationError, PresentationPageUnavailable, PresentationSignInRequired,
+    _TAG_DASHBOARD, _is_flowmind_origin, _unique_visible,
 )
 
-from .service_auth import ServiceAuthError, refresh_interval
+from .service_auth import ServiceAuthError, ServiceAuthUnavailable, refresh_interval
 from .session import ORIGIN
 
 
@@ -25,22 +26,42 @@ class SoarPresentation(Presentation):
         self._flowmind_renew_at = started + refresh_interval(ttl)
         self._flowmind_retry_at = 0
 
+    def _renew_flowmind_for_share(self):
+        try:
+            self._renew_flowmind()
+        except ServiceAuthUnavailable:
+            time.sleep(0.25)
+            self._renew_flowmind()
+
     def _load_page(self, tab, url, *, timeout=15000):
         if not self._flowmind_client or not _is_flowmind_origin(url):
             return super()._load_page(tab, url, timeout=timeout)
         try:
             renewed = time.monotonic() >= self._flowmind_renew_at
             if renewed:
-                self._renew_flowmind()
-            try:
-                return super()._load_page(tab, url, timeout=timeout)
-            except PresentationSignInRequired:
-                if renewed:
-                    raise
-                self._renew_flowmind()
-                return super()._load_page(tab, url, timeout=timeout)
+                self._renew_flowmind_for_share()
+            retried_load = False
+            while True:
+                try:
+                    return super()._load_page(tab, url, timeout=timeout)
+                except PresentationSignInRequired:
+                    if renewed:
+                        raise
+                    self._renew_flowmind_for_share()
+                    renewed = True
+                except PresentationPageUnavailable:
+                    if retried_load:
+                        raise
+                    time.sleep(0.25)
+                    retried_load = True
+        except (ServiceAuthUnavailable, PresentationPageUnavailable) as exc:
+            print(f"FlowMind presentation temporarily unavailable. {exc}", file=sys.stderr, flush=True)
+            raise PresentationError("FlowMind is temporarily unavailable. Try sharing again shortly.") from None
         except ServiceAuthError as exc:
-            raise PresentationSignInRequired(str(exc)) from None
+            print(f"FlowMind presentation service access failed. {exc}", file=sys.stderr, flush=True)
+            raise PresentationError("Dev's FlowMind service access needs administrator attention.") from None
+        except PresentationSignInRequired:
+            raise PresentationError("Dev couldn't establish its FlowMind session. Try sharing again shortly.") from None
 
     def poll(self):
         super().poll()

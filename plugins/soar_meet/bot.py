@@ -150,7 +150,10 @@ def _wait_for_call(page, url, state, stop, *, until=None, start_call=False, expe
     join = page.get_by_text("A call is in progress", exact=True).locator(
         "xpath=../..",
     ).get_by_role("button", name="Join", exact=True).first
+    rejoining = bool(expected_call and state.rejoining)
     join_timeout = 45 if expected_call is not None or until is None else 300
+    if rejoining:
+        join_timeout = 15
     join_seconds = join_timeout if until is None else min(join_timeout, max(0, until - time.time()))
     deadline = time.monotonic() + join_seconds
     next_check = 0.0
@@ -176,7 +179,10 @@ def _wait_for_call(page, url, state, stop, *, until=None, start_call=False, expe
                 call.get("conversationId") == conversation_id and call.get("callId") == expected_call
                 for call in active if isinstance(call, dict)
             ):
-                state.set(error="The invited Soar Meet call is no longer active.")
+                if rejoining:
+                    state.set(leave_reason="call_ended")
+                else:
+                    state.set(error="The invited Soar Meet call is no longer active.")
                 return False, None
             if any(call.get("conversationId") == conversation_id for call in active):
                 for control in (answer, join):
@@ -194,7 +200,12 @@ def _wait_for_call(page, url, state, stop, *, until=None, start_call=False, expe
     if until is not None and time.time() >= until:
         state.set(leave_reason="scheduled_end")
     elif not stop["stop"]:
-        state.set(error="Could not connect to a call in the requested Soar Meet conversation.")
+        if rejoining:
+            if active_call(page.request, conversation_id, expected_call):
+                raise _RejoinTimedOut
+            state.set(leave_reason="call_ended")
+        else:
+            state.set(error="Could not connect to a call in the requested Soar Meet conversation.")
     return False, None
 
 
@@ -475,6 +486,10 @@ class _BrowserClosed(RuntimeError):
     pass
 
 
+class _RejoinTimedOut(RuntimeError):
+    pass
+
+
 @contextlib.contextmanager
 def _watch_browser_close(page, state, stop):
     def recoverable():
@@ -636,22 +651,23 @@ def _run_browser(playwright, args, url, state, stop):
                 state.set(realtime=True, realtime_device=rt["bridge_info"]["device_name"])
             _connect_browser(playwright, args, url, rt, state, stop)
             return
-        except (_BrowserClosed, PlaywrightError) as exc:
+        except (_BrowserClosed, _RejoinTimedOut, PlaywrightError) as exc:
             if not isinstance(exc, _BrowserClosed) and not state.rejoining:
                 raise
             if stop["stop"]:
                 return
             if attempt >= len(_REJOIN_DELAYS):
-                state.set(error="Soar Meet Chrome closed and rejoin attempts were exhausted.")
+                state.set(error="Dev couldn't reconnect to the original Soar Meet call.")
                 return
             state.set(in_call=False, captioning=False, realtime_ready=False, error=None,
                       presentation_state="idle", presentation_tab=None, rejoining=True,
                       rejoin_attempts=attempt + 1)
+            reason = "The rejoin timed out" if isinstance(exc, _RejoinTimedOut) else "The browser connection closed"
         finally:
             rt["audio_stop"]["stop"] = True
             _teardown_realtime(rt)
         args = SimpleNamespace(**{**vars(args), "expected_call_id": state.call_id, "start_call": False})
-        print("Soar Meet Chrome closed. Rejoining the original call.", file=sys.stderr, flush=True)
+        print(f"Soar Meet: {reason}. Rejoining the original call.", file=sys.stderr, flush=True)
         deadline = time.monotonic() + _REJOIN_DELAYS[attempt]
         while not stop["stop"] and (remaining := deadline - time.monotonic()) > 0:
             time.sleep(min(0.25, remaining))
