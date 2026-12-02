@@ -524,7 +524,7 @@ def _restore_active_share(page, presentation, state, stop, conversation_id, part
     if saved is None:
         return
     state.recovery_share = None
-    original_id, url, title = saved
+    original_id, target = saved
     if original_id != state.call_id:
         return
 
@@ -544,7 +544,7 @@ def _restore_active_share(page, presentation, state, stop, conversation_id, part
             if status in ("call_ended", "call_replaced"):
                 return
             if status == "connected" and member_call_id == original_id:
-                presentation.restore_share((url, title), confirmed)
+                presentation.restore_share(target, confirmed)
                 return
             page.wait_for_timeout(200)
         state.set(presentation_error="Dev couldn't verify its connection to restore sharing.")
@@ -665,7 +665,7 @@ def _connect_browser(playwright, args, url, rt, state, stop):
             if (presentation is not None and state.call_id and not state.leave_reason and not stop["stop"]
                     and (type(exc).__name__ == "TargetClosedError" or page.is_closed())):
                 if share := presentation.recovery_share():
-                    state.recovery_share = (state.call_id, *share)
+                    state.recovery_share = (state.call_id, share)
             raise
         finally:
             if presentation is not None:
