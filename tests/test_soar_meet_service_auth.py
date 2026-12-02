@@ -1,0 +1,209 @@
+"""Exercise unattended Soar Meet auth without contacting a deployment."""
+
+import base64
+import sys
+import unittest
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
+
+
+def hermes_module(name, **members):
+    module = ModuleType(name)
+    module.__dict__.update(members)
+    return module
+
+
+# The standalone plugin checkout does not ship the Hermes or Playwright runtime.
+with patch.dict(sys.modules, {
+    "hermes_constants": hermes_module("hermes_constants", get_hermes_home=lambda: "/tmp/test-hermes"),
+    "utils": hermes_module("utils", atomic_json_write=Mock()),
+    "hermes_cli.browser_runtime": hermes_module("hermes_cli.browser_runtime", chromium_executable=lambda: "chrome"),
+    "playwright.sync_api": hermes_module("playwright.sync_api", Error=OSError),
+    "plugins.google_meet": hermes_module(
+        "plugins.google_meet", __path__=[str(Path(__file__).resolve().parents[1] / "plugins" / "google_meet")],
+    ),
+    "plugins.google_meet.agent_turn": hermes_module("plugins.google_meet.agent_turn", MeetAgentTurn=object),
+    "plugins.google_meet.audio_bridge": hermes_module("plugins.google_meet.audio_bridge", AudioBridge=Mock()),
+    "plugins.google_meet.meet_bot": hermes_module(
+        "plugins.google_meet.meet_bot", _BotState=object, _STATUS_FIELDS=(),
+        _start_realtime_speaker=Mock(), _teardown_realtime=Mock(),
+    ),
+    "plugins.google_meet.wake_caption": hermes_module("plugins.google_meet.wake_caption", CaptionWake=Mock()),
+}):
+    from plugins.soar_meet import bot, invite_listener, presentation, service_auth
+
+
+TOKEN_URL = "https://identity.example/token"
+WS_URL = "wss://relay.example/ws"
+DASHBOARD = "https://build.soar.inc/dashboard"
+USER = {"id": "dev-id", "name": "Dev Agent"}
+
+
+def response(status, body=None, headers=None):
+    return SimpleNamespace(status=status, headers=headers or {}, json=lambda: body, dispose=Mock())
+
+
+class ServiceAuthTests(unittest.TestCase):
+    def test_separate_credentials_exchange_into_same_cookie_context(self):
+        request = Mock()
+        comms_token = response(200, {"access_token": "comms-token", "token_type": "Bearer", "expires_in": 300})
+        comms_session = response(200, {"user": {**USER, "role": "employee"}, "expiresIn": 200},
+                                 {"set-cookie": "comms=opaque"})
+        build_token = response(200, {"access_token": "build-token", "token_type": "Bearer", "expires_in": 300})
+        build_session = response(204, headers={"set-cookie": "flowmind=opaque"})
+        request.post.side_effect = [comms_token, comms_session, build_token, build_session]
+        cfg = service_auth.ServiceAuth.from_settings({
+            "COMMS_CLIENT_ID": "comms-dev", "COMMS_CLIENT_SECRET": "a+b",
+            "FLOWMIND_CLIENT_ID": "build-dev", "FLOWMIND_CLIENT_SECRET": "other",
+            "SOAR_ID_TOKEN_URL": TOKEN_URL, "COMMS_WS_URL": WS_URL,
+        }.get)
+        self.assertEqual(cfg.comms.open_comms(request), (USER, 200))
+        self.assertEqual(cfg.flowmind.open_flowmind(request), 300)
+        comms_auth, comms_api, build_auth, build_api = request.post.call_args_list
+        self.assertEqual(comms_auth.args[0], TOKEN_URL)
+        self.assertEqual(comms_auth.kwargs["form"], {"grant_type": "client_credentials"})
+        basic = base64.b64decode(comms_auth.kwargs["headers"]["Authorization"].split()[1])
+        self.assertEqual(basic, b"comms-dev:a%2Bb")
+        self.assertEqual(build_auth.args[0], TOKEN_URL)
+        self.assertEqual(comms_api.args[0], "https://meet.soar.inc/api/auth/dev-session")
+        self.assertEqual(comms_api.kwargs["headers"], {"Authorization": "Bearer comms-token"})
+        self.assertEqual(build_api.args[0], "https://build.soar.inc/api/auth/presentation-session")
+        self.assertEqual(build_api.kwargs["headers"], {"Authorization": "Bearer build-token"})
+        self.assertTrue(all(call.kwargs["max_redirects"] == 0 for call in request.post.call_args_list))
+        for item in (comms_token, comms_session, build_token, build_session):
+            item.dispose.assert_called_once()
+
+    def test_legacy_is_opt_out_and_partial_service_config_is_rejected(self):
+        cfg = service_auth.ServiceAuth.from_settings({}.get)
+        self.assertIsNone(cfg.comms)
+        self.assertIsNone(cfg.flowmind)
+        with self.assertRaises(service_auth.ServiceAuthError):
+            service_auth.ServiceAuth.from_settings({"COMMS_CLIENT_ID": "dev"}.get)
+        with self.assertRaises(service_auth.ServiceAuthError):
+            service_auth.ServiceAuth.from_settings({"COMMS_WS_URL": "wss://relay.example/ws?token=bad"}.get)
+
+    def test_refusal_has_no_bearer_in_errors_and_does_not_retry_legacy(self):
+        request = Mock()
+        request.post.side_effect = OSError("Authorization: secret unredacted")
+        client = service_auth.ServiceClient(TOKEN_URL, "comms-dev", "secret unredacted")
+        with self.assertRaisesRegex(service_auth.ServiceAuthError, "token endpoint could not be reached") as error:
+            client.open_comms(request)
+        self.assertNotIn("secret", str(error.exception))
+        self.assertNotIn("secret", repr(client))
+        request.post.assert_called_once()
+
+    def test_cold_invite_listener_bootstraps_a_separate_session(self):
+        playwright = Mock()
+        client = Mock()
+        client.open_comms.return_value = (USER, 300)
+        cfg = service_auth.ServiceAuth(client, None, WS_URL)
+        request = playwright.request.new_context.return_value
+        with patch.object(invite_listener, "request_identity", return_value=USER), patch.object(
+            invite_listener, "_listen"
+        ) as listen:
+            invite_listener._listen_service(playwright, cfg, set())
+        playwright.request.new_context.assert_called_once_with()
+        client.open_comms.assert_called_once_with(request)
+        listen.assert_called_once()
+        self.assertEqual(listen.call_args.args[:3], (request, USER, WS_URL))
+        self.assertGreater(listen.call_args.kwargs["listen_for"], 200)
+        request.dispose.assert_called_once()
+
+    def test_cold_meeting_browser_authenticates_before_opening_the_call(self):
+        playwright, client, state = Mock(), Mock(), Mock()
+        client.open_comms.return_value = (USER, 300)
+        browser = playwright.chromium.launch.return_value
+        context = browser.new_context.return_value
+        page = context.new_page.return_value
+        args = SimpleNamespace(mode="transcribe", headed=False, until=10, start_call=True)
+        service = service_auth.ServiceAuth(client, None, None)
+        url = "https://meet.soar.inc/chat/conversation?join=1"
+
+        def exchange(_request):
+            page.goto.assert_not_called()
+            return USER, 300
+
+        client.open_comms.side_effect = exchange
+        with patch.object(bot.ServiceAuth, "load", return_value=service), patch.object(
+            bot, "read_json"
+        ) as read_saved, patch.object(bot, "identity", return_value=USER), patch.object(
+            bot, "_wait_for_call", return_value=(False, None)
+        ):
+            bot._connect_browser(playwright, args, url, {}, state, {"stop": False})
+        self.assertIsNone(browser.new_context.call_args.kwargs["storage_state"])
+        read_saved.assert_not_called()
+        client.open_comms.assert_called_once_with(context.request)
+        page.goto.assert_called_once_with(url, wait_until="domcontentloaded", timeout=30000)
+
+    def test_comms_renews_the_same_context_and_fails_if_identity_changes(self):
+        request = Mock()
+        client = Mock()
+        client.open_comms.side_effect = [(USER, 300), ({**USER, "id": "different"}, 300)]
+        renew = bot._comms_renewal(request, client, USER, 100, 300)
+        with patch.object(bot.time, "monotonic", side_effect=[339, 340, 579, 580]):
+            renew()
+            renew()
+            renew()
+            self.assertEqual(client.open_comms.call_count, 1)
+            with self.assertRaisesRegex(service_auth.ServiceAuthError, "participant changed"):
+                renew()
+        self.assertEqual(client.open_comms.call_args.args, (request,))
+
+    def test_late_invite_does_not_start_or_join_a_replacement_call(self):
+        page = Mock()
+        with patch.object(bot, "active_call", return_value=None):
+            bot._pin_invited_call(page, "conversation", "expected")
+            (_, start), (_, join) = [entry.args for entry in page.route.call_args_list]
+            route = Mock(request=SimpleNamespace(method="POST", url=(
+                "https://meet.soar.inc/api/comms/v1/conversations/conversation/calls/replacement/join-token"
+            )))
+            start(route)
+            join(route)
+            self.assertEqual([entry.kwargs["status"] for entry in route.fulfill.call_args_list], [404, 404])
+            route.continue_.assert_not_called()
+
+    def test_flowmind_renews_before_share_and_while_same_tab_is_active(self):
+        context = SimpleNamespace(request=Mock())
+        obj = presentation.SoarPresentation(
+            SimpleNamespace(context=context), Mock(), capture_key="capture", flowmind_client=Mock(),
+        )
+        obj._flowmind_client.open_flowmind.return_value = 300
+        tab = object()
+        with patch.object(presentation.time, "monotonic", return_value=100), patch.object(
+            presentation.Presentation, "_load_page", return_value=DASHBOARD
+        ) as load:
+            self.assertEqual(obj._load_page(tab, DASHBOARD), DASHBOARD)
+            load.assert_called_once_with(tab, DASHBOARD, timeout=15000)
+        obj._flowmind_client.open_flowmind.assert_called_once_with(context.request)
+        obj.phase, obj.url, obj.tab = "presenting", DASHBOARD, tab
+        with patch.object(presentation.Presentation, "poll"), patch.object(
+            presentation.time, "monotonic", return_value=340
+        ):
+            obj.poll()
+        self.assertEqual(obj._flowmind_client.open_flowmind.call_count, 2)
+        self.assertIs(obj.tab, tab)
+
+    def test_flowmind_auth_is_never_used_on_another_origin(self):
+        obj = presentation.SoarPresentation(Mock(), Mock(), capture_key="key", flowmind_client=Mock())
+        url = "https://build.soar.inc.example/dashboard"
+        with patch.object(presentation.Presentation, "_load_page", return_value=url):
+            self.assertEqual(obj._load_page(Mock(), url), url)
+        obj._flowmind_client.open_flowmind.assert_not_called()
+
+    def test_flowmind_retries_unexpected_expiry_once_in_the_same_tab(self):
+        obj = presentation.SoarPresentation(Mock(), Mock(), capture_key="key", flowmind_client=Mock())
+        obj._flowmind_renew_at = 400
+        obj._flowmind_client.open_flowmind.return_value = 300
+        tab = object()
+        with patch.object(presentation.time, "monotonic", return_value=100), patch.object(
+            presentation.Presentation, "_load_page",
+            side_effect=[presentation.PresentationSignInRequired("expired"), DASHBOARD],
+        ) as load:
+            self.assertEqual(obj._load_page(tab, DASHBOARD), DASHBOARD)
+        self.assertEqual([step.args[:2] for step in load.call_args_list], [(tab, DASHBOARD)] * 2)
+        obj._flowmind_client.open_flowmind.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

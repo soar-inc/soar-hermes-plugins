@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -20,6 +21,8 @@ from plugins.google_meet.meet_bot import _BotState, _STATUS_FIELDS, _start_realt
 from plugins.google_meet.wake_caption import CaptionWake
 from utils import atomic_json_write
 
+from .invite_listener import active_call, valid_call_id
+from .service_auth import ServiceAuth, ServiceAuthError, chromium_env, refresh_interval
 from .session import ORIGIN, identity, meeting_url, read_json, workspace
 
 _FIRST_PARTICIPANT_WAIT_S = 10 * 60
@@ -124,7 +127,7 @@ def _ring_answer(page, conversations, target):
     ).first
 
 
-def _wait_for_call(page, url, state, stop, *, until=None, start_call=False):
+def _wait_for_call(page, url, state, stop, *, until=None, start_call=False, expected_call=None):
     target_url = urlsplit(url)
     conversation_id = target_url.path.rsplit("/", 1)[-1]
     conversations = _get_comms(page, "conversations")
@@ -159,13 +162,19 @@ def _wait_for_call(page, url, state, stop, *, until=None, start_call=False):
             next_check = time.monotonic() + 1
             if _button(page, "Leave call").is_visible():
                 continue
+            if expected_call and not any(
+                call.get("conversationId") == conversation_id and call.get("callId") == expected_call
+                for call in active if isinstance(call, dict)
+            ):
+                state.set(error="The invited Soar Meet call is no longer active.")
+                return False, None
             if any(call.get("conversationId") == conversation_id for call in active):
                 for control in (answer, join):
                     if control is not None and control.is_visible() and control.is_enabled():
                         control.click(timeout=3_000)
                         attempted = True
                         break
-            elif until is None or start_call:
+            elif expected_call is None and (until is None or start_call):
                 if _click_if_visible(page, "Call now"):
                     attempted = True
                     started_at = time.monotonic()
@@ -226,7 +235,8 @@ def _log_call_presence(event, state, **details):
 
 
 def _drain(page, state, realtime, wake, stop, *, conversation_id, participant_id, wake_session=None, until=None,
-           first_participant_deadline=None, presentation=None, on_prompt=None, queue_ready=None):
+           first_participant_deadline=None, presentation=None, on_prompt=None, queue_ready=None,
+           renew_session=None):
     listener = None
     if wake:
         listener = CaptionWake(
@@ -250,6 +260,8 @@ def _drain(page, state, realtime, wake, stop, *, conversation_id, participant_id
         if until is not None and time.time() >= until:
             state.set(leave_reason="scheduled_end")
             return
+        if renew_session is not None:
+            renew_session()
         now = time.monotonic()
         if _button(page, "Leave call").is_visible():
             if control_missing_since is not None:
@@ -365,21 +377,23 @@ def _voice_share_context(playwright, url, saved, stack):
     profile = stack.enter_context(meet_chrome_profile())
     context = playwright.chromium.launch_persistent_context(
         profile, channel="chromium", executable_path=chromium_executable(), headless=False,
+        env=chromium_env(),
         args=["--mute-audio", "--start-maximized"], ignore_default_args=["--disable-infobars"],
         locale="en-US", no_viewport=True, service_workers="block",
     )
     stack.callback(context.close)
     # Preserve the shared browser's site logins. Only seed the saved Soar host cookies.
-    try:
-        current = identity(context)
-    except ValueError:
-        current = {}
-    if current.get("id") != saved["user"]["id"]:
-        host = urlsplit(ORIGIN).hostname
-        cookies = [cookie for cookie in saved["storage_state"].get("cookies", [])
-                   if cookie.get("domain") == host]
-        if cookies:
-            context.add_cookies(cookies)
+    if saved is not None:
+        try:
+            current = identity(context)
+        except ValueError:
+            current = {}
+        if current.get("id") != saved["user"]["id"]:
+            host = urlsplit(ORIGIN).hostname
+            cookies = [cookie for cookie in saved["storage_state"].get("cookies", [])
+                       if cookie.get("domain") == host]
+            if cookies:
+                context.add_cookies(cookies)
     key, guard = capture_browser_config(url, native_picker=True)
     context.add_init_script(guard)
     caption_layout = {"origin": ORIGIN, "path": urlsplit(url).path.rstrip("/")}
@@ -388,8 +402,60 @@ def _voice_share_context(playwright, url, saved, stack):
     return context, page, key
 
 
+def _pin_invited_call(page, conversation, expected_call):
+    base = f"{ORIGIN}/api/comms/v1/conversations/{conversation}/calls"
+
+    def attach_existing(route):
+        if route.request.method != "POST":
+            route.continue_()
+            return
+        try:
+            call = active_call(page.request, conversation, expected_call)
+        except (PlaywrightError, ValueError, RuntimeError):
+            route.fulfill(status=503, json={"error": "call_unavailable"})
+            return
+        # The UI uses the same POST to start or answer. An invitation must
+        # never create a replacement call after the invitee has hung up.
+        if call is None:
+            route.fulfill(status=404, json={"error": "call_ended"})
+        else:
+            route.fulfill(json=call)
+
+    def pin_join_token(route):
+        expected_path = f"/api/comms/v1/conversations/{conversation}/calls/{expected_call}/join-token"
+        if urlsplit(route.request.url).path != expected_path:
+            route.fulfill(status=404, json={"error": "call_replaced"})
+        else:
+            route.continue_()
+
+    page.route(re.compile(rf"^{re.escape(base)}(?:\?.*)?$"), attach_existing)
+    page.route(re.compile(rf"^{re.escape(base)}/[^/]+/join-token(?:\?.*)?$"), pin_join_token)
+
+
+def _comms_renewal(request, client, expected, started, ttl):
+    renew_at = started + refresh_interval(ttl)
+
+    def renew():
+        nonlocal renew_at
+        started = time.monotonic()
+        if started < renew_at:
+            return
+        try:
+            user, ttl = client.open_comms(request)
+        except ServiceAuthError as exc:
+            print(f"Soar Meet browser session renewal delayed. {exc}", file=sys.stderr, flush=True)
+            renew_at = started + 10
+            return
+        if user["id"] != expected["id"]:
+            raise ServiceAuthError("The configured Soar Meet participant changed during this call.")
+        renew_at = started + refresh_interval(ttl)
+
+    return renew
+
+
 def _connect_browser(playwright, args, url, rt, state, stop):
-    saved = read_json(workspace() / "auth.json")
+    service = ServiceAuth.load()
+    saved = None if service.comms else read_json(workspace() / "auth.json")
     voice_share = getattr(args, "voice_share", False)
     chromium_args = ["--mute-audio", "--use-fake-ui-for-media-stream"]
     if args.mode == "transcribe":
@@ -401,22 +467,35 @@ def _connect_browser(playwright, args, url, rt, state, stop):
         else:
             browser = playwright.chromium.launch(
                 channel="chromium", executable_path=chromium_executable(), headless=not args.headed,
-                args=chromium_args,
+                args=chromium_args, env=chromium_env(),
             )
             stack.callback(browser.close)
             context = browser.new_context(
-                storage_state=saved["storage_state"], locale="en-US", viewport={"width": 1440, "height": 900},
+                storage_state=None if saved is None else saved["storage_state"],
+                locale="en-US", viewport={"width": 1440, "height": 900},
             )
         context.grant_permissions(["microphone"], origin=ORIGIN)
+        renew_session = None
+        if service.comms:
+            started = time.monotonic()
+            expected, ttl = service.comms.open_comms(context.request)
+            renew_session = _comms_renewal(context.request, service.comms, expected, started, ttl)
+        else:
+            expected = saved["user"]
         user = identity(context)
-        if user["id"] != saved["user"]["id"]:
-            raise ValueError("The saved Soar account changed. Run soar-meet auth as the bot.")
+        if user["id"] != expected["id"]:
+            raise ValueError("The Soar Meet browser did not establish the configured participant session.")
         state.set(signed_in_as=user["name"])
         if not voice_share:
             page = context.new_page()
+        conversation_id = urlsplit(url).path.rsplit("/", 1)[-1]
+        expected_call = getattr(args, "expected_call_id", None)
+        if expected_call:
+            _pin_invited_call(page, conversation_id, expected_call)
         page.goto(url, wait_until="domcontentloaded", timeout=30_000)
         state.set(join_attempted_at=time.time())
-        connected, started_at = _wait_for_call(page, url, state, stop, until=args.until, start_call=args.start_call)
+        connected, started_at = _wait_for_call(page, url, state, stop, until=args.until, start_call=args.start_call,
+                                               expected_call=expected_call)
         if not connected:
             return
         first_participant_deadline = (
@@ -436,19 +515,20 @@ def _connect_browser(playwright, args, url, rt, state, stop):
                 if voice_share:
                     from .presentation import SoarAgentTurn, SoarPresentation
 
-                    presentation = SoarPresentation(page, state, capture_key=capture_key, native_picker=True)
+                    presentation = SoarPresentation(page, state, capture_key=capture_key, native_picker=True,
+                                                    flowmind_client=service.flowmind)
                     agent_turn = SoarAgentTurn(presentation, args.wake_session)
                     state.set(presentation_state="idle")
                     threading.Thread(target=agent_turn.warm_up, name="soar-meet-warm-up", daemon=True).start()
             else:
                 _click_if_visible(page, "Mute microphone")
                 state.set(mic_state="muted")
-            conversation_id = urlsplit(url).path.rsplit("/", 1)[-1]
             _drain(page, state, rt, user["name"] if args.wake else None, stop,
                    conversation_id=conversation_id, participant_id=user["id"],
                    wake_session=args.wake_session, until=args.until,
                    first_participant_deadline=first_participant_deadline,
-                   presentation=presentation, on_prompt=agent_turn, queue_ready=queue_ready)
+                   presentation=presentation, on_prompt=agent_turn, queue_ready=queue_ready,
+                   renew_session=renew_session)
         finally:
             if presentation is not None:
                 with contextlib.suppress(Exception):
@@ -482,9 +562,12 @@ def main():
     parser.add_argument("--wake-session")
     parser.add_argument("--until", type=int)
     parser.add_argument("--start-call", action="store_true")
+    parser.add_argument("--expected-call-id")
     args = parser.parse_args()
     if args.voice_share and (args.mode != "realtime" or not args.wake):
         parser.error("--voice-share requires realtime and --wake")
+    if args.expected_call_id is not None and (not valid_call_id(args.expected_call_id) or args.start_call):
+        parser.error("An invite must target one existing call.")
     url = meeting_url(args.url)
     state = _SoarState(args.out_dir, args.out_dir.name, url)
     stop = {"stop": False}

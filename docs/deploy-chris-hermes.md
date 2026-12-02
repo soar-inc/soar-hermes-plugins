@@ -82,6 +82,29 @@ Open the authorization URL on your workstation and select the account whose prim
 
 Google Meet saves its browser state under `workspace/meetings/auth.json`. Soar Meet saves it under `workspace/soar-meet/auth.json`. The Soar account needs membership in the target conversation.
 
+### Unattended Soar Meet and FlowMind
+
+Enable this only once the matching Soar ID registrations and the Comms and FlowMind browser exchanges are available. Configure the following in the bot profile via the approved secret process:
+
+| Variable | Value |
+| --- | --- |
+| `SOAR_MEET_SOAR_ID_TOKEN_URL` | The approved Soar ID HTTPS token endpoint, ending in `/token`. |
+| `SOAR_MEET_COMMS_CLIENT_ID`, `SOAR_MEET_COMMS_CLIENT_SECRET` | Dev's confidential Comms client and its secret. Comms must map this credential to the existing participant account. |
+| `SOAR_MEET_COMMS_WS_URL` | The approved Comms WebSocket URL, ending in `/ws`, without a query string. Used for direct invites. |
+| `SOAR_MEET_FLOWMIND_CLIENT_ID`, `SOAR_MEET_FLOWMIND_CLIENT_SECRET` | Dev's separate confidential FlowMind client and its secret. FlowMind must map it to the approved presentation account. |
+
+Each pair enables service authentication for its app. Leave the pair unset to use the existing browser sign-in. A service-auth failure is reported without falling back to a saved human session. Client secrets belong on the server and are excluded from Chromium's process environment.
+
+Run the direct invite listener in the same bot profile using the existing supervised process setup:
+
+```bash
+"$hermes_cli" -p long-horizon soar-meet listen-invites
+```
+
+The listener opens its own Comms session and reconnects with a fresh WebSocket ticket. The meeting browser opens and renews its own Comms session independently. Before presenting FlowMind in a Soar meeting, the plugin opens a browser session in the same context as the shared tab and renews it while the tab is being shared. The Google Calendar watcher and Google Meet continue to use their existing sign-ins. For a legacy direct invite listener, enroll separately with `soar-meet invite-auth` before running `listen-invites`.
+
+Verify with an empty test browser profile and no saved Soar Meet or invite state. Use **Add to call**, confirm the existing Dev Agent account joins, and ask Dev to share the FlowMind home dashboard. Keep the call and share open through token expiry to verify renewal. Then verify a scheduled Soar Meet join using the existing calendar watcher.
+
 ## 4. Verify the watcher before scheduling
 
 ```bash
