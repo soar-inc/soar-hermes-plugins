@@ -28,6 +28,7 @@ from .session import ORIGIN, identity, meeting_url, read_json, workspace
 _FIRST_PARTICIPANT_WAIT_S = 10 * 60
 _CALL_CONTROL_GRACE_S = 5
 _CALL_PRESENCE_POLL_S = 2
+_REJOIN_DELAYS = (2, 5)
 
 
 # Soar's auto-PiP action moves the call to a floating window without captions.
@@ -81,10 +82,16 @@ _CAPTIONS = """
 
 class _SoarState(_BotState):
     signed_in_as = None
+    call_id = None
+    rejoining = False
+    rejoin_attempts = 0
+    first_participant_deadline = None
+    had_company = False
 
     def _flush(self):
         data = {key: getattr(self, attr) if attr else None for key, attr, _ in _STATUS_FIELDS}
-        data.update(signedInAs=self.signed_in_as, transcriptPath=str(self.transcript_path), pid=os.getpid())
+        data.update(signedInAs=self.signed_in_as, callId=self.call_id, rejoining=self.rejoining,
+                    rejoinAttempts=self.rejoin_attempts, transcriptPath=str(self.transcript_path), pid=os.getpid())
         atomic_json_write(self.status_path, data, mode=0o600)
 
 
@@ -141,7 +148,8 @@ def _wait_for_call(page, url, state, stop, *, until=None, start_call=False, expe
     join = page.get_by_text("A call is in progress", exact=True).locator(
         "xpath=../..",
     ).get_by_role("button", name="Join", exact=True).first
-    join_seconds = 45 if until is None else min(300, max(0, until - time.time()))
+    join_timeout = 45 if expected_call is not None or until is None else 300
+    join_seconds = join_timeout if until is None else min(join_timeout, max(0, until - time.time()))
     deadline = time.monotonic() + join_seconds
     next_check = 0.0
     attempted = False
@@ -251,8 +259,8 @@ def _drain(page, state, realtime, wake, stop, *, conversation_id, participant_id
     absent_checks = 0
     next_toggle = 0.0
     next_occupancy_check = 0.0
-    current_call_id = None
-    had_company = False
+    current_call_id = state.call_id
+    had_company = state.had_company
     alone_since = None
     primed = False
     previous_caption_surface = None
@@ -273,14 +281,17 @@ def _drain(page, state, realtime, wake, stop, *, conversation_id, participant_id
                 call_id, participants = _call_occupancy(page, conversation_id)
                 checked_at = time.monotonic()
                 next_occupancy_check = checked_at + 5
-                if call_id and call_id != current_call_id:
+                if current_call_id and call_id and call_id != current_call_id:
+                    state.set(leave_reason="call_ended")
+                    return
+                if call_id:
                     current_call_id = call_id
-                    had_company = False
-                    alone_since = None
                 known_count = bool(call_id) and type(participants) is int and participants >= 1
                 if known_count and participants > 1:
                     had_company = True
                     first_participant_deadline = None
+                    state.had_company = True
+                    state.first_participant_deadline = None
                 elif (known_count and participants == 1 and first_participant_deadline is not None
                       and checked_at >= first_participant_deadline):
                     state.set(leave_reason="no_participants_timeout")
@@ -370,6 +381,11 @@ def _drain(page, state, realtime, wake, stop, *, conversation_id, participant_id
         page.wait_for_timeout(max(1, (next_iteration - time.monotonic()) * 1000))
 
 
+def _close_browser(resource):
+    with contextlib.suppress(PlaywrightError):
+        resource.close()
+
+
 def _voice_share_context(playwright, url, saved, stack):
     from plugins.google_meet.chrome_profile import meet_chrome_profile
     from plugins.google_meet.presentation import capture_browser_config
@@ -381,7 +397,7 @@ def _voice_share_context(playwright, url, saved, stack):
         args=["--mute-audio", "--start-maximized"], ignore_default_args=["--disable-infobars"],
         locale="en-US", no_viewport=True, service_workers="block",
     )
-    stack.callback(context.close)
+    stack.callback(_close_browser, context)
     # Preserve the shared browser's site logins. Only seed the saved Soar host cookies.
     if saved is not None:
         try:
@@ -453,6 +469,36 @@ def _comms_renewal(request, client, expected, started, ttl):
     return renew
 
 
+class _BrowserClosed(RuntimeError):
+    pass
+
+
+@contextlib.contextmanager
+def _watch_browser_close(page, state, stop):
+    def recoverable():
+        return state.call_id and state.joined_at is not None and not state.leave_reason and not stop["stop"]
+
+    try:
+        yield
+    except PlaywrightError as exc:
+        if recoverable() and (type(exc).__name__ == "TargetClosedError" or page.is_closed()):
+            raise _BrowserClosed from exc
+        raise
+    if recoverable() and page.is_closed():
+        raise _BrowserClosed
+
+
+def _joined_call_id(response, conversation_id):
+    """Remember the actual successful join-token request, including for calendar starts."""
+    url = urlsplit(response.url)
+    prefix = f"/api/comms/v1/conversations/{conversation_id}/calls/"
+    if (f"{url.scheme}://{url.netloc}" != ORIGIN or response.request.method != "POST"
+            or not response.ok or not url.path.startswith(prefix) or not url.path.endswith("/join-token")):
+        return None
+    value = url.path[len(prefix):-len("/join-token")]
+    return value if valid_call_id(value) else None
+
+
 def _connect_browser(playwright, args, url, rt, state, stop):
     service = ServiceAuth.load()
     saved = None if service.comms else read_json(workspace() / "auth.json")
@@ -469,7 +515,7 @@ def _connect_browser(playwright, args, url, rt, state, stop):
                 channel="chromium", executable_path=chromium_executable(), headless=not args.headed,
                 args=chromium_args, env=chromium_env(),
             )
-            stack.callback(browser.close)
+            stack.callback(_close_browser, browser)
             context = browser.new_context(
                 storage_state=None if saved is None else saved["storage_state"],
                 locale="en-US", viewport={"width": 1440, "height": 900},
@@ -490,17 +536,36 @@ def _connect_browser(playwright, args, url, rt, state, stop):
             page = context.new_page()
         conversation_id = urlsplit(url).path.rsplit("/", 1)[-1]
         expected_call = getattr(args, "expected_call_id", None)
+        stack.enter_context(_watch_browser_close(page, state, stop))
+        joined_id = None
+
+        def remember_join(response):
+            nonlocal joined_id
+            if call_id := _joined_call_id(response, conversation_id):
+                joined_id = call_id
+
+        page.on("response", remember_join)
+        if getattr(state, "rejoining", False) and not active_call(context.request, conversation_id, expected_call):
+            state.set(leave_reason="call_ended")
+            return
         if expected_call:
             _pin_invited_call(page, conversation_id, expected_call)
+        if stop["stop"]:
+            return
         page.goto(url, wait_until="domcontentloaded", timeout=30_000)
         state.set(join_attempted_at=time.time())
         connected, started_at = _wait_for_call(page, url, state, stop, until=args.until, start_call=args.start_call,
                                                expected_call=expected_call)
         if not connected:
             return
-        first_participant_deadline = (
-            started_at + _FIRST_PARTICIPANT_WAIT_S if args.until is not None and started_at is not None else None
-        )
+        call_id = expected_call or joined_id
+        if call_id is None:
+            presence, candidate = _call_connection(page, conversation_id, None, user["id"])
+            if presence == "connected" and valid_call_id(candidate):
+                call_id = candidate
+        state.set(call_id=call_id, rejoining=False)
+        if args.until is not None and started_at is not None:
+            state.first_participant_deadline = started_at + _FIRST_PARTICIPANT_WAIT_S
         presentation = agent_turn = queue_ready = None
         try:
             _click_if_visible(page, "Turn camera off")
@@ -509,7 +574,8 @@ def _connect_browser(playwright, args, url, rt, state, stop):
                 _button(page, "Mute microphone").wait_for(state="visible", timeout=10_000)
                 state.set(mic_state="unmuted")
                 queue_ready = threading.Event()
-                _start_realtime_speaker(rt, _realtime_config(state.out_dir), stop, state, queue_ready=queue_ready)
+                _start_realtime_speaker(rt, _realtime_config(state.out_dir), rt.get("audio_stop", stop), state,
+                                        queue_ready=queue_ready)
                 if not state.realtime_ready:
                     return
                 if voice_share:
@@ -526,7 +592,7 @@ def _connect_browser(playwright, args, url, rt, state, stop):
             _drain(page, state, rt, user["name"] if args.wake else None, stop,
                    conversation_id=conversation_id, participant_id=user["id"],
                    wake_session=args.wake_session, until=args.until,
-                   first_participant_deadline=first_participant_deadline,
+                   first_participant_deadline=state.first_participant_deadline,
                    presentation=presentation, on_prompt=agent_turn, queue_ready=queue_ready,
                    renew_session=renew_session)
         finally:
@@ -547,6 +613,42 @@ def _realtime_config(out_dir):
         realtime_voice=os.environ.get("HERMES_MEET_REALTIME_VOICE") or "alloy",
         realtime_instructions=os.environ.get("HERMES_MEET_REALTIME_INSTRUCTIONS", ""),
     )
+
+
+def _run_browser(playwright, args, url, state, stop):
+    for attempt in range(len(_REJOIN_DELAYS) + 1):
+        if stop["stop"] or (args.until is not None and time.time() >= args.until):
+            if not stop["stop"]:
+                state.set(leave_reason="scheduled_end")
+            return
+        rt = {"audio_stop": {"stop": False}}
+        try:
+            if args.mode == "realtime":
+                rt["bridge"] = AudioBridge(name_prefix=f"hermes_soar_{os.getpid()}")
+                rt["bridge_info"] = rt["bridge"].setup()
+                os.environ["PULSE_SOURCE"] = rt["bridge_info"]["device_name"]
+                state.set(realtime=True, realtime_device=rt["bridge_info"]["device_name"])
+            _connect_browser(playwright, args, url, rt, state, stop)
+            return
+        except (_BrowserClosed, PlaywrightError) as exc:
+            if not isinstance(exc, _BrowserClosed) and not state.rejoining:
+                raise
+            if stop["stop"]:
+                return
+            if attempt >= len(_REJOIN_DELAYS):
+                state.set(error="Soar Meet Chrome closed and rejoin attempts were exhausted.")
+                return
+            state.set(in_call=False, captioning=False, realtime_ready=False, error=None,
+                      presentation_state="idle", presentation_tab=None, rejoining=True,
+                      rejoin_attempts=attempt + 1)
+        finally:
+            rt["audio_stop"]["stop"] = True
+            _teardown_realtime(rt)
+        args = SimpleNamespace(**{**vars(args), "expected_call_id": state.call_id, "start_call": False})
+        print("Soar Meet Chrome closed. Rejoining the original call.", file=sys.stderr, flush=True)
+        deadline = time.monotonic() + _REJOIN_DELAYS[attempt]
+        while not stop["stop"] and (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(0.25, remaining))
 
 
 def main():
@@ -573,22 +675,16 @@ def main():
     stop = {"stop": False}
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.update(stop=True))
-    rt = {}
     try:
-        if args.mode == "realtime":
-            rt["bridge"] = AudioBridge(name_prefix=f"hermes_soar_{os.getpid()}")
-            rt["bridge_info"] = rt["bridge"].setup()
-            os.environ["PULSE_SOURCE"] = rt["bridge_info"]["device_name"]
-            state.set(realtime=True, realtime_device=rt["bridge_info"]["device_name"])
         with sync_playwright() as playwright:
-            _connect_browser(playwright, args, url, rt, state, stop)
+            _run_browser(playwright, args, url, state, stop)
     except Exception as exc:
         state.set(error=f"{type(exc).__name__}: {exc}")
     finally:
         reason = state.leave_reason or ("requested" if stop["stop"] else "error" if state.error else "call_ended")
         stop["stop"] = True
-        _teardown_realtime(rt)
-        state.set(in_call=False, captioning=False, realtime_ready=False, exited=True, leave_reason=reason)
+        state.set(in_call=False, captioning=False, realtime_ready=False, rejoining=False, exited=True,
+                  leave_reason=reason)
     return int(bool(state.error))
 
 

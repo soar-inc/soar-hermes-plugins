@@ -167,26 +167,62 @@ def _offer_join(request, user_id, conversation, call_id, sent_at):
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     print("Skipped direct invite while the calendar watcher was running.", flush=True)
-                    return
+                    return False
                 time.sleep(0.2)
         if not all(_idle(_hermes(plugin, "status")) for plugin in ("meet", "soar-meet")):
             print("Skipped direct invite while a meeting was active or status was unavailable.", flush=True)
-            return
+            return False
         if time.time() - sent_at > _MAX_AGE or not active_call(request, conversation, call_id):
             print("Skipped expired or ended direct invite.", flush=True)
-            return
+            return False
         roster = api_json(request, f"conversations/{conversation}/calls/{call_id}/participants")
         members = roster.get("participants") if isinstance(roster, dict) and roster.get("callId") == call_id else None
         if not isinstance(members, list) or not members or user_id in members:
             print("Skipped direct invite without a live roster or while Dev was already connected.", flush=True)
-            return
+            return False
         result = _hermes("soar-meet", "join", f"{ORIGIN}/chat/{conversation}", "--mode", "realtime",
                          "--wake", "--voice-share", "--expected-call-id", call_id)
         print(f"Direct invite join launched (PID {result.get('pid')})." if result.get("ok")
               else "Direct invite join declined by the plugin.", flush=True)
+        return bool(result.get("ok"))
 
 
-def _listen(request, user, socket_url, seen, listen_for=240):
+def _offer_unseen(request, user_id, invite, seen, now):
+    if invite is None:
+        return
+    seen.intersection_update(item for item in tuple(seen) if now - item[2] <= _MAX_AGE)
+    # The live event and its ledger row can be stamped a few milliseconds apart.
+    if any(item[:2] == invite[:2] and abs(item[2] - invite[2]) < 1 for item in seen):
+        return
+    if _offer_join(request, user_id, *invite):
+        seen.add(invite)
+
+
+def _reconcile_invites(request, user_id, seen):
+    body = api_json(request, "calls/dev-invites")
+    invites = body.get("invites") if isinstance(body, dict) else None
+    if not isinstance(invites, list):
+        raise ValueError("Soar Comms did not return pending invites.")
+    for entry in invites:
+        if not isinstance(entry, dict):
+            continue
+        conversation, call_id = entry.get("conversationId"), entry.get("callId")
+        if not (valid_call_id(conversation) and valid_call_id(call_id)):
+            continue
+        try:
+            invited_at = datetime.fromisoformat(entry["invitedAt"].replace("Z", "+00:00"))
+            if invited_at.utcoffset() is None:
+                continue
+            sent_at = invited_at.timestamp()
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            continue
+        now = time.time()
+        if -5 <= now - sent_at <= _MAX_AGE:
+            _offer_unseen(request, user_id, (conversation, call_id, sent_at), seen, now)
+
+
+def _listen(request, user, socket_url, seen, listen_for=240, recover_invites=False):
+    from playwright.sync_api import Error as PlaywrightError
     from websockets.sync.client import connect
 
     ticket = api_json(request, "auth/ws-ticket", post=True).get("ticket")
@@ -200,18 +236,26 @@ def _listen(request, user, socket_url, seen, listen_for=240):
         print("Connected as Dev Agent. Listening for direct Soar Meet invites.", flush=True)
         # Periodically reconnect to obtain a new short-lived ticket and refresh the web session.
         until = time.monotonic() + listen_for
+        # Subscribe first to cover the race between the snapshot and live delivery.
+        reconcile_at = time.monotonic() if recover_invites else None
+        reported_replay_failure = False
         while (remaining := until - time.monotonic()) > 0:
+            if reconcile_at is not None and time.monotonic() >= reconcile_at:
+                try:
+                    _reconcile_invites(request, user["id"], seen)
+                except (ApiRefused, PlaywrightError, ValueError) as exc:
+                    if not reported_replay_failure:
+                        print(f"Invite catch-up unavailable ({type(exc).__name__}), still listening live.", flush=True)
+                        reported_replay_failure = True
+                    reconcile_at = time.monotonic() + _WAIT
+                else:
+                    reconcile_at = None
             try:
                 frame = json.loads(socket.recv(timeout=min(10, remaining)))
             except (TimeoutError, ValueError):
                 continue
             now = time.time()
-            invite = direct_invite(frame, user["id"], now)
-            if invite is None or invite in seen:
-                continue
-            seen.intersection_update(item for item in tuple(seen) if now - item[2] <= _MAX_AGE)
-            seen.add(invite)
-            _offer_join(request, user["id"], *invite)
+            _offer_unseen(request, user["id"], direct_invite(frame, user["id"], now), seen, now)
 
 
 def _listen_service(playwright, service, seen):
@@ -226,7 +270,7 @@ def _listen_service(playwright, service, seen):
         remaining = refresh_interval(ttl) - (time.monotonic() - started)
         if remaining <= 0:
             raise ServiceAuthError("The invite listener's Comms session lifetime is too short.")
-        _listen(request, user, service.ws_url, seen, listen_for=min(240, remaining))
+        _listen(request, user, service.ws_url, seen, listen_for=min(240, remaining), recover_invites=True)
     finally:
         request.dispose()
 

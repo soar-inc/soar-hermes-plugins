@@ -110,8 +110,102 @@ class ServiceAuthTests(unittest.TestCase):
         self.assertGreater(listen.call_args.kwargs["listen_for"], 200)
         request.dispose.assert_called_once()
 
+    def test_reconnect_recovers_fresh_named_invite_and_deduplicates_live_delivery(self):
+        sent = invite_listener.datetime.fromisoformat("2026-12-02T12:00:00+00:00").timestamp()
+        pending = {"invites": [
+            {"conversationId": "room", "callId": "call-1", "invitedAt": "2026-12-02T12:00:00Z"},
+            {"conversationId": "room", "callId": "call-2", "invitedAt": "2026-12-02T11:59:00Z"},
+            {"conversationId": "room", "callId": "call-3", "invitedAt": "2026-12-02T12:00:00"},
+        ]}
+        request, seen = Mock(), set()
+        with patch.object(invite_listener, "api_json", return_value=pending) as api, patch.object(
+            invite_listener.time, "time", return_value=sent + 5
+        ), patch.object(invite_listener, "_offer_join", return_value=True) as offer:
+            invite_listener._reconcile_invites(request, USER["id"], seen)
+            invite_listener._offer_unseen(request, USER["id"], ("room", "call-1", sent + 0.25), seen, sent + 5)
+            invite_listener._reconcile_invites(request, USER["id"], seen)
+        api.assert_called_with(request, "calls/dev-invites")
+        offer.assert_called_once_with(request, USER["id"], "room", "call-1", sent)
+
+    def test_reconnect_checks_pending_invites_after_socket_identity_is_verified(self):
+        request, connect, socket = Mock(), Mock(), Mock()
+        connect.return_value.__enter__ = lambda _: socket
+        connect.return_value.__exit__ = lambda *_: False
+        socket.recv.side_effect = [
+            '{"event":"connected","data":{"userId":"someone-else"}}',
+            '{"event":"connected","data":{"userId":"dev-id"}}',
+            OSError("socket closed"),
+        ]
+        seen = set()
+        with patch.dict(sys.modules, {
+            "playwright.sync_api": hermes_module("playwright.sync_api", Error=OSError),
+            "websockets.sync.client": hermes_module("websockets.sync.client", connect=connect),
+        }), patch.object(invite_listener, "api_json", return_value={"ticket": "short-ticket"}), patch.object(
+            invite_listener, "_reconcile_invites"
+        ) as replay:
+            with self.assertRaisesRegex(ValueError, "identity could not be verified"):
+                invite_listener._listen(request, USER, WS_URL, seen, recover_invites=True)
+            replay.assert_not_called()
+            with self.assertRaisesRegex(OSError, "socket closed"):
+                invite_listener._listen(request, USER, WS_URL, seen, recover_invites=True)
+            replay.assert_called_once_with(request, USER["id"], seen)
+
+    def test_browser_recovery_pins_original_call_and_disables_start(self):
+        state = SimpleNamespace(call_id=None, rejoining=False)
+        state.set = lambda **values: vars(state).update(values)
+        args = SimpleNamespace(mode="transcribe", until=None, start_call=True, expected_call_id=None)
+        stop = {"stop": False}
+        calls = []
+
+        def connect(_playwright, options, _url, realtime, *_):
+            calls.append((options, realtime["audio_stop"]))
+            if len(calls) == 1:
+                state.call_id = "original-call"
+                raise bot._BrowserClosed
+            self.assertTrue(calls[0][1]["stop"])
+            self.assertTrue(state.rejoining)
+            self.assertEqual(options.expected_call_id, "original-call")
+            self.assertFalse(options.start_call)
+
+        with patch.object(bot, "_connect_browser", side_effect=connect), patch.object(bot, "_REJOIN_DELAYS", (0,)):
+            bot._run_browser(Mock(), args, "https://meet.soar.inc/chat/room?join=1", state, stop)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(state.rejoin_attempts, 1)
+
+    def test_intentional_leave_does_not_trigger_browser_recovery(self):
+        page = Mock()
+        page.is_closed.return_value = True
+        state = SimpleNamespace(call_id="original-call", joined_at=123, leave_reason="voice_requested")
+        with bot._watch_browser_close(page, state, {"stop": False}):
+            pass
+        state.leave_reason = None
+        with bot._watch_browser_close(page, state, {"stop": True}):
+            pass
+        with self.assertRaises(bot._BrowserClosed):
+            with bot._watch_browser_close(page, state, {"stop": False}):
+                pass
+
+    def test_target_closed_error_triggers_recovery_even_before_page_close_event(self):
+        class TargetClosedError(OSError):
+            pass
+
+        page = Mock()
+        page.is_closed.return_value = False
+        state = SimpleNamespace(call_id="original-call", joined_at=123, leave_reason=None)
+        with self.assertRaises(bot._BrowserClosed):
+            with bot._watch_browser_close(page, state, {"stop": False}):
+                raise TargetClosedError("Chrome connection closed")
+
+    def test_scheduled_end_prevents_browser_restart(self):
+        state = Mock(call_id="original-call", rejoining=True)
+        args = SimpleNamespace(mode="realtime", until=0, start_call=True)
+        with patch.object(bot, "_connect_browser") as connect:
+            bot._run_browser(Mock(), args, "https://meet.soar.inc/chat/room", state, {"stop": False})
+        connect.assert_not_called()
+        state.set.assert_called_once_with(leave_reason="scheduled_end")
+
     def test_cold_meeting_browser_authenticates_before_opening_the_call(self):
-        playwright, client, state = Mock(), Mock(), Mock()
+        playwright, client, state = Mock(), Mock(), Mock(rejoining=False)
         client.open_comms.return_value = (USER, 300)
         browser = playwright.chromium.launch.return_value
         context = browser.new_context.return_value

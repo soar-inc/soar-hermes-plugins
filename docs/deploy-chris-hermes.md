@@ -105,6 +105,10 @@ The listener opens its own Comms session and reconnects with a fresh WebSocket t
 
 Verify with an empty test browser profile and no saved Soar Meet or invite state. Use **Add to call**, confirm the existing Dev Agent account joins, and ask Dev to share the FlowMind home dashboard. Keep the call and share open through token expiry to verify renewal. Then verify a scheduled Soar Meet join using the existing calendar watcher.
 
+With service authentication enabled, the listener checks Comms for named invites after every WebSocket reconnect. Test by disconnecting the listener briefly, using **Add to call**, then reconnecting within 45 seconds while the same call is still running. The Comms backend must include the pending-invite endpoint.
+
+For browser recovery, close Dev's Chrome window during a test call while another participant stays connected. Dev tries to reopen the original call up to twice and keeps the existing transcript. It won't start a replacement call. Ask Dev to share again if it was presenting when Chrome closed. A deliberate leave or the scheduled end cancels recovery.
+
 ## 4. Verify the watcher before scheduling
 
 ```bash
