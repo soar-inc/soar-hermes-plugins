@@ -22,6 +22,7 @@ from .session import ORIGIN, read_json, request_identity, workspace
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _MAX_AGE = 45
 _WAIT = 10
+_RETRY_INVITE_S = 3
 
 
 def _invite_path():
@@ -166,36 +167,37 @@ def _offer_join(request, user_id, conversation, call_id, sent_at):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    print("Skipped direct invite while the calendar watcher was running.", flush=True)
                     return False
                 time.sleep(0.2)
         if not all(_idle(_hermes(plugin, "status")) for plugin in ("meet", "soar-meet")):
-            print("Skipped direct invite while a meeting was active or status was unavailable.", flush=True)
             return False
         if time.time() - sent_at > _MAX_AGE or not active_call(request, conversation, call_id):
-            print("Skipped expired or ended direct invite.", flush=True)
-            return False
+            return True
         roster = api_json(request, f"conversations/{conversation}/calls/{call_id}/participants")
         members = roster.get("participants") if isinstance(roster, dict) and roster.get("callId") == call_id else None
-        if not isinstance(members, list) or not members or user_id in members:
-            print("Skipped direct invite without a live roster or while Dev was already connected.", flush=True)
+        if not isinstance(members, list) or not members:
             return False
+        if user_id in members:
+            return True
         result = _hermes("soar-meet", "join", f"{ORIGIN}/chat/{conversation}", "--mode", "realtime",
                          "--wake", "--voice-share", "--expected-call-id", call_id)
-        print(f"Direct invite join launched (PID {result.get('pid')})." if result.get("ok")
-              else "Direct invite join declined by the plugin.", flush=True)
-        return bool(result.get("ok"))
+        if result.get("ok"):
+            print(f"Direct invite join launched (PID {result.get('pid')}).", flush=True)
+            return True
+        return False
 
 
 def _offer_unseen(request, user_id, invite, seen, now):
     if invite is None:
-        return
+        return True
     seen.intersection_update(item for item in tuple(seen) if now - item[2] <= _MAX_AGE)
     # The live event and its ledger row can be stamped a few milliseconds apart.
     if any(item[:2] == invite[:2] and abs(item[2] - invite[2]) < 1 for item in seen):
-        return
-    if _offer_join(request, user_id, *invite):
+        return True
+    handled = _offer_join(request, user_id, *invite)
+    if handled:
         seen.add(invite)
+    return handled
 
 
 def _reconcile_invites(request, user_id, seen):
@@ -203,6 +205,7 @@ def _reconcile_invites(request, user_id, seen):
     invites = body.get("invites") if isinstance(body, dict) else None
     if not isinstance(invites, list):
         raise ValueError("Soar Comms did not return pending invites.")
+    retry = False
     for entry in invites:
         if not isinstance(entry, dict):
             continue
@@ -218,7 +221,9 @@ def _reconcile_invites(request, user_id, seen):
             continue
         now = time.time()
         if -5 <= now - sent_at <= _MAX_AGE:
-            _offer_unseen(request, user_id, (conversation, call_id, sent_at), seen, now)
+            handled = _offer_unseen(request, user_id, (conversation, call_id, sent_at), seen, now)
+            retry = retry or not handled
+    return retry
 
 
 def _listen(request, user, socket_url, seen, listen_for=240, recover_invites=False):
@@ -242,20 +247,27 @@ def _listen(request, user, socket_url, seen, listen_for=240, recover_invites=Fal
         while (remaining := until - time.monotonic()) > 0:
             if reconcile_at is not None and time.monotonic() >= reconcile_at:
                 try:
-                    _reconcile_invites(request, user["id"], seen)
+                    retry = _reconcile_invites(request, user["id"], seen)
                 except (ApiRefused, PlaywrightError, ValueError) as exc:
                     if not reported_replay_failure:
                         print(f"Invite catch-up unavailable ({type(exc).__name__}), still listening live.", flush=True)
                         reported_replay_failure = True
                     reconcile_at = time.monotonic() + _WAIT
                 else:
-                    reconcile_at = None
+                    reconcile_at = time.monotonic() + _RETRY_INVITE_S if retry else None
+            timeout = min(10, until - time.monotonic())
+            if reconcile_at is not None:
+                timeout = min(timeout, reconcile_at - time.monotonic())
+            if timeout <= 0:
+                continue
             try:
-                frame = json.loads(socket.recv(timeout=min(10, remaining)))
+                frame = json.loads(socket.recv(timeout=timeout))
             except (TimeoutError, ValueError):
                 continue
             now = time.time()
-            _offer_unseen(request, user["id"], direct_invite(frame, user["id"], now), seen, now)
+            handled = _offer_unseen(request, user["id"], direct_invite(frame, user["id"], now), seen, now)
+            if not handled and recover_invites and reconcile_at is None:
+                reconcile_at = time.monotonic() + _RETRY_INVITE_S
 
 
 def _listen_service(playwright, service, seen):

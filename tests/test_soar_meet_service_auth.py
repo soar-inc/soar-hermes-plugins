@@ -150,6 +150,47 @@ class ServiceAuthTests(unittest.TestCase):
                 invite_listener._listen(request, USER, WS_URL, seen, recover_invites=True)
             replay.assert_called_once_with(request, USER["id"], seen)
 
+    def test_pending_invite_retries_while_roster_is_not_ready(self):
+        sent = invite_listener.datetime.fromisoformat("2026-12-02T12:00:00+00:00").timestamp()
+        pending = {"invites": [{"conversationId": "room", "callId": "call-1",
+                                "invitedAt": "2026-12-02T12:00:00Z"}]}
+        request, seen = Mock(), set()
+        with patch.object(invite_listener, "api_json", return_value=pending), patch.object(
+            invite_listener.time, "time", return_value=sent + 5
+        ), patch.object(invite_listener, "_offer_join", side_effect=[False, True]) as offer:
+            self.assertTrue(invite_listener._reconcile_invites(request, USER["id"], seen))
+            self.assertFalse(seen)
+            self.assertFalse(invite_listener._reconcile_invites(request, USER["id"], seen))
+            self.assertFalse(invite_listener._reconcile_invites(request, USER["id"], seen))
+        self.assertEqual(offer.call_count, 2)
+
+    def test_service_listener_retries_pending_invite_without_reconnecting(self):
+        request, connect, socket = Mock(), Mock(), Mock()
+        connect.return_value.__enter__ = lambda _: socket
+        connect.return_value.__exit__ = lambda *_: False
+        now = [100]
+
+        def receive(timeout):
+            if socket.recv.call_count == 1:
+                return '{"event":"connected","data":{"userId":"dev-id"}}'
+            if socket.recv.call_count == 2:
+                self.assertEqual(timeout, invite_listener._RETRY_INVITE_S)
+                now[0] += timeout
+                raise TimeoutError
+            raise OSError("socket closed")
+
+        socket.recv.side_effect = receive
+        with patch.dict(sys.modules, {
+            "playwright.sync_api": hermes_module("playwright.sync_api", Error=OSError),
+            "websockets.sync.client": hermes_module("websockets.sync.client", connect=connect),
+        }), patch.object(invite_listener, "api_json", return_value={"ticket": "short-ticket"}), patch.object(
+            invite_listener, "_reconcile_invites", side_effect=[True, False]
+        ) as replay, patch.object(invite_listener.time, "monotonic", side_effect=lambda: now[0]):
+            with self.assertRaisesRegex(OSError, "socket closed"):
+                invite_listener._listen(request, USER, WS_URL, set(), recover_invites=True)
+        self.assertEqual(replay.call_count, 2)
+        connect.assert_called_once()
+
     def test_browser_recovery_pins_original_call_and_disables_start(self):
         state = SimpleNamespace(call_id=None, rejoining=False)
         state.set = lambda **values: vars(state).update(values)

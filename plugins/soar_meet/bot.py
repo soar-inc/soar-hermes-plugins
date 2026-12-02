@@ -84,6 +84,7 @@ class _SoarState(_BotState):
     signed_in_as = None
     call_id = None
     rejoining = False
+    rejoined_at = None
     rejoin_attempts = 0
     first_participant_deadline = None
     had_company = False
@@ -91,7 +92,8 @@ class _SoarState(_BotState):
     def _flush(self):
         data = {key: getattr(self, attr) if attr else None for key, attr, _ in _STATUS_FIELDS}
         data.update(signedInAs=self.signed_in_as, callId=self.call_id, rejoining=self.rejoining,
-                    rejoinAttempts=self.rejoin_attempts, transcriptPath=str(self.transcript_path), pid=os.getpid())
+                    rejoinAttempts=self.rejoin_attempts, rejoinedAt=self.rejoined_at,
+                    transcriptPath=str(self.transcript_path), pid=os.getpid())
         atomic_json_write(self.status_path, data, mode=0o600)
 
 
@@ -563,7 +565,11 @@ def _connect_browser(playwright, args, url, rt, state, stop):
             presence, candidate = _call_connection(page, conversation_id, None, user["id"])
             if presence == "connected" and valid_call_id(candidate):
                 call_id = candidate
-        state.set(call_id=call_id, rejoining=False)
+        if state.rejoining:
+            state.set(call_id=call_id, rejoining=False, rejoined_at=time.time())
+            print("Soar Meet rejoined the original call.", file=sys.stderr, flush=True)
+        else:
+            state.set(call_id=call_id)
         if args.until is not None and started_at is not None:
             state.first_participant_deadline = started_at + _FIRST_PARTICIPANT_WAIT_S
         presentation = agent_turn = queue_ready = None
