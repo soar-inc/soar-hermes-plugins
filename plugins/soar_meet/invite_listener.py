@@ -23,6 +23,7 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _MAX_AGE = 45
 _WAIT = 10
 _RETRY_INVITE_S = 3
+_AVAILABILITY_INTERVAL_S = 8
 
 
 def _invite_path():
@@ -140,10 +141,10 @@ def direct_invite(frame, user_id, now):
     return (conversation, call_id, sent_at.timestamp()) if -5 <= age <= _MAX_AGE else None
 
 
-def _hermes(*args):
+def _hermes(*args, timeout=20):
     result = subprocess.run(
         [str(Path.home() / ".local/bin/hermes"), "-p", "long-horizon", *args],
-        text=True, capture_output=True, timeout=20,
+        text=True, capture_output=True, timeout=timeout,
     )
     return json.loads(result.stdout)
 
@@ -153,6 +154,31 @@ def _idle(status):
         status.get("ok") or status.get("reason") == "no active meeting"
         or status.get("error") == "No Soar Meet run found."
     )
+
+
+def _invite_availability():
+    statuses = []
+    for plugin in ("soar-meet", "meet"):
+        try:
+            status = _hermes(plugin, "status", timeout=2)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return "unknown"
+        if not isinstance(status, dict):
+            return "unknown"
+        if status.get("alive") is True:
+            return "busy"
+        statuses.append(status)
+    return "ready" if all(map(_idle, statuses)) else "unknown"
+
+
+def _report_availability(request):
+    response = request.post(f"{ORIGIN}/api/comms/v1/calls/dev-invite-heartbeat",
+                            data={"status": _invite_availability()}, timeout=1_500, max_redirects=0)
+    try:
+        if not response.ok:
+            raise ApiRefused(response.status)
+    finally:
+        response.dispose()
 
 
 def _offer_join(request, user_id, conversation, call_id, sent_at):
@@ -226,7 +252,7 @@ def _reconcile_invites(request, user_id, seen):
     return retry
 
 
-def _listen(request, user, socket_url, seen, listen_for=240, recover_invites=False):
+def _listen(request, user, socket_url, seen, listen_for=240, recover_invites=False, report_availability=False):
     from playwright.sync_api import Error as PlaywrightError
     from websockets.sync.client import connect
 
@@ -243,7 +269,9 @@ def _listen(request, user, socket_url, seen, listen_for=240, recover_invites=Fal
         until = time.monotonic() + listen_for
         # Subscribe first to cover the race between the snapshot and live delivery.
         reconcile_at = time.monotonic() if recover_invites else None
+        heartbeat_at = time.monotonic() if report_availability else None
         reported_replay_failure = False
+        reported_heartbeat_failure = False
         while (remaining := until - time.monotonic()) > 0:
             if reconcile_at is not None and time.monotonic() >= reconcile_at:
                 try:
@@ -255,9 +283,19 @@ def _listen(request, user, socket_url, seen, listen_for=240, recover_invites=Fal
                     reconcile_at = time.monotonic() + _WAIT
                 else:
                     reconcile_at = time.monotonic() + _RETRY_INVITE_S if retry else None
+            if heartbeat_at is not None and time.monotonic() >= heartbeat_at:
+                try:
+                    _report_availability(request)
+                except (ApiRefused, PlaywrightError) as exc:
+                    if not reported_heartbeat_failure:
+                        print(f"Invite status report unavailable ({type(exc).__name__}).", flush=True)
+                        reported_heartbeat_failure = True
+                heartbeat_at = time.monotonic() + _AVAILABILITY_INTERVAL_S
             timeout = min(10, until - time.monotonic())
             if reconcile_at is not None:
                 timeout = min(timeout, reconcile_at - time.monotonic())
+            if heartbeat_at is not None:
+                timeout = min(timeout, heartbeat_at - time.monotonic())
             if timeout <= 0:
                 continue
             try:
@@ -282,7 +320,8 @@ def _listen_service(playwright, service, seen):
         remaining = refresh_interval(ttl) - (time.monotonic() - started)
         if remaining <= 0:
             raise ServiceAuthError("The invite listener's Comms session lifetime is too short.")
-        _listen(request, user, service.ws_url, seen, listen_for=min(240, remaining), recover_invites=True)
+        _listen(request, user, service.ws_url, seen, listen_for=min(240, remaining),
+                recover_invites=True, report_availability=True)
     finally:
         request.dispose()
 

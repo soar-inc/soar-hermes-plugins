@@ -121,8 +121,22 @@ class ServiceAuthTests(unittest.TestCase):
         listen.assert_called_once()
         self.assertEqual(listen.call_args.args[:3], (request, USER, WS_URL))
         self.assertGreater(listen.call_args.kwargs["listen_for"], 200)
+        self.assertTrue(listen.call_args.kwargs["report_availability"])
         request.dispose.assert_called_once()
 
+    def test_invite_heartbeat_distinguishes_busy_ready_and_unknown(self):
+        cases = [
+            ([{"alive": True, "inCall": True}], "busy"),
+            ([{"alive": False, "ok": True}, {"reason": "no active meeting"}], "ready"),
+            ([{"error": "unavailable"}, {"reason": "no active meeting"}], "unknown"),
+        ]
+        for statuses, expected in cases:
+            with self.subTest(status=expected), patch.object(invite_listener, "_hermes", side_effect=statuses):
+                request = Mock()
+                heartbeat = request.post.return_value
+                invite_listener._report_availability(request)
+                self.assertEqual(request.post.call_args.kwargs["data"], {"status": expected})
+                heartbeat.dispose.assert_called_once()
     def test_reconnect_recovers_fresh_named_invite_and_deduplicates_live_delivery(self):
         sent = invite_listener.datetime.fromisoformat("2026-12-02T12:00:00+00:00").timestamp()
         pending = {"invites": [
@@ -246,6 +260,67 @@ class ServiceAuthTests(unittest.TestCase):
                         self.assertEqual(bot._wait_for_call(*args, expected_call="original-call"), (False, None))
                         state.set.assert_called_once_with(leave_reason="call_ended")
                 original.assert_called_once_with(page.request, "room", "original-call")
+
+    def test_share_restore_requires_confirmed_membership_in_original_call(self):
+        for call_id, membership, expect_restore in (
+            ("original", "connected", True),
+            ("original", "call_ended", False),
+            ("original", "participant_absent", False),
+            ("replacement", "connected", False),
+        ):
+            with self.subTest(call_id=call_id, membership=membership):
+                page, share = Mock(), Mock()
+                page.is_closed.return_value = False
+                state = SimpleNamespace(call_id=call_id, recovery_share=("original", DASHBOARD, "FlowMind"), set=Mock())
+                with patch.object(bot, "_call_connection", return_value=(membership, call_id)):
+                    bot._restore_active_share(page, share, state, {"stop": False}, "room", USER["id"], None)
+                    if expect_restore:
+                        target, check = share.restore_share.call_args.args
+                        self.assertEqual(target, (DASHBOARD, "FlowMind"))
+                        self.assertTrue(check())
+                    else:
+                        share.restore_share.assert_not_called()
+                self.assertIsNone(state.recovery_share)
+
+    def test_paused_stopped_and_unverified_shares_do_not_become_recovery_targets(self):
+        obj = presentation.SoarPresentation(Mock(), Mock(), capture_key="capture")
+        obj.tab, obj.url, obj.title = Mock(), DASHBOARD, "FlowMind"
+        for phase in ("idle", "failed", "verifying-presentation"):
+            obj.phase = phase
+            self.assertIsNone(obj.recovery_share())
+        obj.phase = "presenting"
+        self.assertEqual(obj.recovery_share(), (DASHBOARD, "FlowMind"))
+
+    def test_share_restore_reports_success_only_after_capture_and_guards_the_picker(self):
+        state = Mock()
+        obj = presentation.SoarPresentation(Mock(), state, capture_key="capture")
+        picker = Mock()
+        is_original_call = Mock(return_value=False)
+        entry = SimpleNamespace(handler=Mock())
+        modules = {
+            "hermes_cli.config": hermes_module("hermes_cli.config", load_config_readonly=lambda: {}),
+            "hermes_cli.tools_config": hermes_module("hermes_cli.tools_config", _get_platform_tools=lambda *_: ["computer_use"]),
+            "hermes_constants": hermes_module("hermes_constants", get_hermes_home=lambda: "/tmp/profiles/long-horizon"),
+            "plugins.google_meet.presentation": shared_presentation,
+            "plugins.google_meet.picker": hermes_module("plugins.google_meet.picker", select_tab=picker),
+            "plugins.google_meet.voice_tools": hermes_module("plugins.google_meet.voice_tools", uses_computer_use_picker=lambda _: True),
+            "tools.computer_use_tool": hermes_module("tools.computer_use_tool", release_computer_use_session=Mock()),
+            "tools.registry": hermes_module("tools.registry", registry=Mock(get_entry=Mock(return_value=entry))),
+        }
+        with patch.dict(sys.modules, modules), patch.object(obj, "start") as start, patch.object(
+            shared_presentation, "_presentation_url", side_effect=lambda url: url,
+        ):
+            obj.restore_share((DASHBOARD, "FlowMind"), is_original_call)
+            state.set.assert_not_called()
+            callback = start.call_args.kwargs["picker"]
+            with self.assertRaisesRegex(presentation.PresentationError, "original"):
+                callback("window", lambda: True)
+            picker.assert_not_called()
+            is_original_call.return_value = True
+            callback("window", lambda: True)
+            picker.assert_called_once()
+            obj._complete({"ok": True, "state": "presenting"})
+        self.assertGreater(state.set.call_args.kwargs["share_resumed_at"], 0)
 
     def test_intentional_leave_does_not_trigger_browser_recovery(self):
         page = Mock()

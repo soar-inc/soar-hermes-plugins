@@ -2,6 +2,8 @@
 
 import sys
 import time
+from concurrent.futures import Future
+from pathlib import Path
 
 from plugins.google_meet.agent_turn import MeetAgentTurn
 from plugins.google_meet.presentation import (
@@ -76,6 +78,51 @@ class SoarPresentation(Presentation):
 
     def _tag_page(self, tab) -> None:
         tab.evaluate(_TAG_DASHBOARD, {"key": self.capture_key, "origin": ORIGIN})
+
+    def recovery_share(self):
+        # The phase becomes presenting only after Chrome confirms capture.
+        if self.phase == "presenting" and self.tab is not None and self.url:
+            return self.url, self.title
+        return None
+
+    def restore_share(self, target, still_in_original_call):
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.tools_config import _get_platform_tools
+        from hermes_constants import get_hermes_home
+        from plugins.google_meet.picker import select_tab
+        from plugins.google_meet.presentation import _presentation_url
+        from plugins.google_meet.voice_tools import uses_computer_use_picker
+        from tools.computer_use_tool import release_computer_use_session  # Ensure the stock tool is registered.
+        from tools.registry import registry
+
+        entry = registry.get_entry("computer_use")
+        if (not entry or not uses_computer_use_picker(Path(get_hermes_home()))
+                or "computer_use" not in _get_platform_tools(load_config_readonly(), "cli")):
+            raise PresentationError("Dev couldn't resume sharing because computer use is unavailable.")
+        handler = entry.handler
+        session = f"meet-share:{self.capture_key}:restore"
+
+        def picker(window, still_selecting, *, dismiss_only=False):
+            if not still_in_original_call():
+                raise PresentationError("Dev couldn't verify the original Soar Meet call for sharing.")
+            return select_tab(handler, session, window, still_selecting, dismiss_only=dismiss_only)
+
+        def report(result):
+            if not result.cancelled() and result.result().get("ok"):
+                self.state.set(share_resumed_at=time.time())
+                print("Soar Meet resumed the previously active share.", file=sys.stderr, flush=True)
+
+        url, title = target
+        future = Future()
+        future.add_done_callback(report)
+        self.pending = future
+        try:
+            self.start(_presentation_url(url), title, picker=picker)
+        except Exception:
+            future.cancel()
+            self.pending = None
+            release_computer_use_session(session)
+            raise
 
     def _open_share_menu(self, *, native: bool) -> None:
         from tools.bot_desktop import lease

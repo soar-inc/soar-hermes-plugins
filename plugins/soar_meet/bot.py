@@ -86,6 +86,8 @@ class _SoarState(_BotState):
     rejoining = False
     rejoined_at = None
     rejoin_attempts = 0
+    recovery_share = None
+    share_resumed_at = None
     first_participant_deadline = None
     had_company = False
 
@@ -93,6 +95,7 @@ class _SoarState(_BotState):
         data = {key: getattr(self, attr) if attr else None for key, attr, _ in _STATUS_FIELDS}
         data.update(signedInAs=self.signed_in_as, callId=self.call_id, rejoining=self.rejoining,
                     rejoinAttempts=self.rejoin_attempts, rejoinedAt=self.rejoined_at,
+                    shareResumedAt=self.share_resumed_at,
                     transcriptPath=str(self.transcript_path), pid=os.getpid())
         atomic_json_write(self.status_path, data, mode=0o600)
 
@@ -516,6 +519,47 @@ def _joined_call_id(response, conversation_id):
     return value if valid_call_id(value) else None
 
 
+def _restore_active_share(page, presentation, state, stop, conversation_id, participant_id, until):
+    saved = state.recovery_share
+    if saved is None:
+        return
+    state.recovery_share = None
+    original_id, url, title = saved
+    if original_id != state.call_id:
+        return
+
+    def can_restore():
+        return not stop["stop"] and (until is None or time.time() < until) and not page.is_closed()
+
+    def confirmed():
+        return can_restore() and _call_connection(page, conversation_id, original_id, participant_id) == (
+            "connected", original_id,
+        )
+
+    try:
+        for _ in range(5):
+            if not can_restore():
+                return
+            status, member_call_id = _call_connection(page, conversation_id, original_id, participant_id)
+            if status in ("call_ended", "call_replaced"):
+                return
+            if status == "connected" and member_call_id == original_id:
+                presentation.restore_share((url, title), confirmed)
+                return
+            page.wait_for_timeout(200)
+        state.set(presentation_error="Dev couldn't verify its connection to restore sharing.")
+    except PlaywrightError:
+        if page.is_closed():
+            raise
+        state.set(presentation_error="Dev couldn't restore the previous screen share.")
+    except Exception as exc:
+        from plugins.google_meet.presentation import PresentationError
+
+        message = str(exc) if isinstance(exc, PresentationError) else "Dev couldn't restore the previous screen share."
+        state.set(presentation_error=message)
+        print(f"Soar Meet share restore failed ({type(exc).__name__}).", file=sys.stderr, flush=True)
+
+
 def _connect_browser(playwright, args, url, rt, state, stop):
     service = ServiceAuth.load()
     saved = None if service.comms else read_json(workspace() / "auth.json")
@@ -606,6 +650,7 @@ def _connect_browser(playwright, args, url, rt, state, stop):
                                                     flowmind_client=service.flowmind)
                     agent_turn = SoarAgentTurn(presentation, args.wake_session)
                     state.set(presentation_state="idle")
+                    _restore_active_share(page, presentation, state, stop, conversation_id, user["id"], args.until)
                     threading.Thread(target=agent_turn.warm_up, name="soar-meet-warm-up", daemon=True).start()
             else:
                 _click_if_visible(page, "Mute microphone")
@@ -616,6 +661,12 @@ def _connect_browser(playwright, args, url, rt, state, stop):
                    first_participant_deadline=state.first_participant_deadline,
                    presentation=presentation, on_prompt=agent_turn, queue_ready=queue_ready,
                    renew_session=renew_session)
+        except PlaywrightError as exc:
+            if (presentation is not None and state.call_id and not state.leave_reason and not stop["stop"]
+                    and (type(exc).__name__ == "TargetClosedError" or page.is_closed())):
+                if share := presentation.recovery_share():
+                    state.recovery_share = (state.call_id, *share)
+            raise
         finally:
             if presentation is not None:
                 with contextlib.suppress(Exception):
