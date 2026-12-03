@@ -1,5 +1,6 @@
 """Interactive authentication and lifecycle for a local Soar Meet participant."""
 
+import argparse
 import contextlib
 import fcntl
 import json
@@ -14,6 +15,8 @@ from pathlib import Path
 from hermes_cli.browser_runtime import chromium_executable
 from utils import atomic_json_write
 
+from .invite_listener import invite_auth, listen, valid_call_id
+from .service_auth import ServiceAuth, chromium_env
 from .session import ORIGIN, meeting_url, read_json, request_identity, save_auth, workspace
 
 _MODULE = "plugins.soar_meet.bot"
@@ -23,6 +26,8 @@ def register_cli(parser):
     commands = parser.add_subparsers(dest="soar_meet_command", required=True)
     commands.add_parser("setup")
     commands.add_parser("auth")
+    commands.add_parser("invite-auth", help="Enroll the legacy direct-invite listener.")
+    commands.add_parser("listen-invites", help="Join calls explicitly addressed to Dev Agent.")
     join = commands.add_parser("join")
     join.add_argument("url")
     join.add_argument("--mode", choices=("transcribe", "realtime"), default="transcribe")
@@ -35,6 +40,7 @@ def register_cli(parser):
                       help="Leave the scheduled call by this time.")
     join.add_argument("--start-call", action="store_true",
                       help="Start the scheduled call if the conversation is idle.")
+    join.add_argument("--expected-call-id", help=argparse.SUPPRESS)
     commands.add_parser("status")
     transcript = commands.add_parser("transcript")
     transcript.add_argument("--last", type=int, default=20)
@@ -78,7 +84,9 @@ def _auth():
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel="chromium", executable_path=chromium_executable(), headless=False)
+        browser = playwright.chromium.launch(
+            channel="chromium", executable_path=chromium_executable(), headless=False, env=chromium_env(),
+        )
         context = browser.new_context(locale="en-US")
         context.new_page().goto(ORIGIN, wait_until="domcontentloaded", timeout=30_000)
         print("Sign in to Soar Meet as the bot in Chromium, then return here and press Enter.", file=sys.stderr)
@@ -97,17 +105,22 @@ def _setup():
             "authSaved": bool(auth.get("storage_state")), "origin": ORIGIN}
 
 
-def _check_scheduled_join(auth_path, mode):
+def _check_scheduled_join(auth_path, mode, comms=None):
     from playwright.sync_api import Error, sync_playwright
 
-    auth = read_json(auth_path)
-    storage_state = auth.get("storage_state")
-    if not storage_state:
+    storage_state = None if comms else read_json(auth_path).get("storage_state")
+    if not comms and not storage_state:
         raise ValueError("Sign in as the bot with soar-meet auth first.")
     try:
         with sync_playwright() as playwright:
             request = playwright.request.new_context(storage_state=storage_state)
-            request_identity(request)
+            try:
+                expected, _ = comms.open_comms(request) if comms else (None, None)
+                user = request_identity(request)
+                if expected is not None and user != expected:
+                    raise ValueError("Soar Meet did not establish the configured Dev browser session.")
+            finally:
+                request.dispose()
     except Error as exc:
         raise RuntimeError("Could not check the Soar Meet sign-in.") from exc
     if mode == "realtime":
@@ -133,12 +146,16 @@ def _join(args):
         validate_wake_chat(args.wake_session)
     if args.until is not None and args.until <= time.time():
         raise ValueError("The scheduled call has already ended.")
+    expected_call = getattr(args, "expected_call_id", None)
+    if expected_call is not None and (not valid_call_id(expected_call) or args.start_call):
+        raise ValueError("An invite must target one existing call.")
+    service = ServiceAuth.load()
     root = _root()
     auth_path = root / "auth.json"
-    if not auth_path.is_file():
+    if not service.comms and not auth_path.is_file():
         raise ValueError("Sign in as the bot with soar-meet auth first.")
     if args.until is not None:
-        _check_scheduled_join(auth_path, args.mode)
+        _check_scheduled_join(auth_path, args.mode, service.comms)
     env = os.environ.copy()
     if voice_share:
         from hermes_constants import get_hermes_home
@@ -149,6 +166,11 @@ def _join(args):
         profile_home = Path(get_hermes_home())
         if not uses_computer_use_picker(profile_home):
             raise ValueError("--voice-share is available in the long-horizon profile.")
+        if expected_call:
+            from tools.bot_desktop import runtime
+
+            if not runtime.status().running:
+                runtime.start(wait_seconds=10)
         env = bot_screen_env(env)
         env["HERMES_HOME"] = str(profile_home)
         # Fail before starting a call if Google Meet or auth already owns Chrome.
@@ -178,6 +200,8 @@ def _join(args):
             command.extend(("--until", str(args.until)))
         if args.start_call:
             command.append("--start-call")
+        if expected_call:
+            command.extend(("--expected-call-id", expected_call))
         with log.open("ab") as output:
             proc = subprocess.Popen(
                 command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
@@ -227,6 +251,7 @@ def dispatch(args):
     actions = {
         "setup": _setup, "auth": _auth, "join": lambda: _join(args), "status": _status,
         "transcript": lambda: _transcript(args.last), "say": lambda: _say(args.text), "stop": _stop,
+        "invite-auth": invite_auth, "listen-invites": listen,
     }
     old_mask = os.umask(0o077)
     try:

@@ -34,6 +34,10 @@ class PresentationSignInRequired(PresentationError):
     """The page requires a browser login before it can be shown."""
 
 
+class PresentationPageUnavailable(PresentationError):
+    """The server temporarily could not serve the requested page."""
+
+
 def bot_screen_env(env: dict[str, str]) -> dict[str, str]:
     from tools.bot_desktop import lease, runtime
 
@@ -151,7 +155,7 @@ def _sign_in_path(url: str) -> bool:
     return bool(re.match(r"^/(?:login|sign-?in|auth|api/auth)(?:/|$)", urlsplit(url).path, re.I))
 
 
-def _page_route(route, *, navigation_errors: list[PresentationError]) -> None:
+def _page_route(route, *, navigation_errors: list[PresentationError], deadline=None) -> None:
     """Check redirects before forwarding a top-level navigation into the shared tab."""
     from tools.browser_url_policy import url_blocked
 
@@ -166,7 +170,14 @@ def _page_route(route, *, navigation_errors: list[PresentationError]) -> None:
         url = request.url
         for _ in range(5):
             _presentation_url(url)
-            response = route.fetch(url=url, max_redirects=0, timeout=6_000)
+            try:
+                timeout = 6_000 if deadline is None else min(6_000, int((deadline - time.monotonic()) * 1000))
+                if timeout <= 0:
+                    raise TimeoutError
+                response = route.fetch(url=url, max_redirects=0, timeout=timeout)
+            except Exception:
+                navigation_errors.append(PresentationPageUnavailable("The requested page couldn't load."))
+                break
             location = response.headers.get("location")
             if response.status not in {301, 302, 303, 307, 308} or not location:
                 route.fulfill(response=response)
@@ -327,6 +338,7 @@ class Presentation:
         self.picker_epoch = None
         self.click_destination = None
         self.navigation_errors = []
+        self.navigation_deadline = None
         self.title = ""
         self.url = ""
         self.phase = "idle"
@@ -393,6 +405,8 @@ class Presentation:
         if (response is None and final_url == url
                 and previous.split("#", 1)[0] == final_url.split("#", 1)[0]):
             return final_url
+        if response is not None and (response.status in (408, 429) or 500 <= response.status < 600):
+            raise PresentationPageUnavailable("The requested page didn't load successfully.")
         if response is None or not response.ok:
             raise PresentationError("The requested page didn't load successfully.")
         return final_url
@@ -500,7 +514,9 @@ class Presentation:
 
         tab = self.meet.context.new_page()
         try:
-            tab.route("**/*", lambda route: _page_route(route, navigation_errors=self.navigation_errors))
+            tab.route("**/*", lambda route: _page_route(
+                route, navigation_errors=self.navigation_errors, deadline=self.navigation_deadline,
+            ))
             tab.on("popup", lambda popup: popup.close())
             final_url = self._load_page(tab, url)
             mark("share_page_ready")

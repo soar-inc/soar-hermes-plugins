@@ -33,12 +33,15 @@ def read_json(path: Path) -> dict:
 
 def request_identity(request) -> dict:
     response = request.get(f"{ORIGIN}/api/auth/session", timeout=10_000, max_redirects=0)
-    if not response.ok:
-        raise ValueError("Soar session is invalid or expired. Run soar-meet auth again.")
-    user = response.json().get("user") or {}
-    if not user.get("id") or not user.get("name"):
-        raise ValueError("Soar did not return a signed-in participant.")
-    return {"id": user["id"], "name": user["name"]}
+    try:
+        if not response.ok:
+            raise ValueError("Soar Meet returned no valid browser session.")
+        user = response.json().get("user") or {}
+        if not user.get("id") or not user.get("name"):
+            raise ValueError("Soar did not return a signed-in participant.")
+        return {"id": user["id"], "name": user["name"]}
+    finally:
+        response.dispose()
 
 
 def identity(context) -> dict:
