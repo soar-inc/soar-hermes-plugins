@@ -3,6 +3,8 @@
 import base64
 import sys
 import unittest
+from concurrent.futures import Future
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
@@ -152,7 +154,40 @@ class ServiceAuthTests(unittest.TestCase):
             invite_listener._offer_unseen(request, USER["id"], ("room", "call-1", sent + 0.25), seen, sent + 5)
             invite_listener._reconcile_invites(request, USER["id"], seen)
         api.assert_called_with(request, "calls/dev-invites")
-        offer.assert_called_once_with(request, USER["id"], "room", "call-1", sent)
+        offer.assert_called_once_with(request, USER["id"], "room", "call-1", sent, acknowledge=True)
+
+    def test_escalation_live_event_only_answers_the_explicitly_named_invitee(self):
+        sent = "2026-12-02T12:00:00Z"
+        now = invite_listener.datetime.fromisoformat(sent.replace("Z", "+00:00")).timestamp()
+        payload = {"callId": "group-call", "namedInvitees": [USER["id"]]}
+        frame = {"event": "domain-event", "data": {"type": "comms.call.started", "actor": "alice",
+                 "conversationId": "new-group", "occurredAt": sent, "payload": payload}}
+        self.assertEqual(invite_listener.direct_invite(frame, USER["id"], now), ("new-group", "group-call", now))
+        self.assertIsNone(invite_listener.direct_invite(frame, "original-peer", now))
+        del payload["namedInvitees"]
+        self.assertIsNone(invite_listener.direct_invite(frame, USER["id"], now))
+
+    def test_failed_launch_stays_replayable_until_actual_media_admission(self):
+        request, seen = Mock(), set()
+        request.post.return_value.ok = True
+        request.post.return_value.json.return_value = {"admitted": True}
+        now = 100
+        invite = ("group", "call", now)
+        idle = {"ok": True, "alive": False}
+        roster = {"callId": "call", "participants": ["alice"]}
+        admitted = {"callId": "call", "participants": ["alice", USER["id"]]}
+        with TemporaryDirectory() as home, patch.object(invite_listener, "get_hermes_home", return_value=home), patch.object(
+            invite_listener, "active_call", return_value=True
+        ), patch.object(invite_listener.time, "time", return_value=now), patch.object(
+            invite_listener, "api_json", side_effect=[roster, roster, admitted]
+        ), patch.object(invite_listener, "_hermes", side_effect=[idle, idle, {"ok": True}, idle, idle, {"ok": True}]) as cli:
+            for _ in range(2):
+                self.assertFalse(invite_listener._offer_unseen(request, USER["id"], invite, seen, now, acknowledge=True))
+                self.assertFalse(seen)
+            self.assertTrue(invite_listener._offer_unseen(request, USER["id"], invite, seen, now, acknowledge=True))
+        self.assertEqual(sum(call.args[1] == "join" for call in cli.call_args_list), 2)
+        request.post.assert_called_once()
+        self.assertIn(invite, seen)
 
     def test_reconnect_checks_pending_invites_after_socket_identity_is_verified(self):
         request, connect, socket = Mock(), Mock(), Mock()
@@ -261,6 +296,34 @@ class ServiceAuthTests(unittest.TestCase):
                         state.set.assert_called_once_with(leave_reason="call_ended")
                 original.assert_called_once_with(page.request, "room", "original-call")
 
+    def test_transient_rejoin_http_error_uses_remaining_retry(self):
+        state = SimpleNamespace(call_id="original", rejoining=False)
+        state.set = lambda **fields: vars(state).update(fields)
+        args = SimpleNamespace(mode="transcribe", until=None, start_call=True)
+        with patch.object(bot, "_connect_browser", side_effect=[
+            bot._BrowserClosed(), invite_listener.ApiRefused(502), None,
+        ]) as connect, patch.object(bot, "_REJOIN_DELAYS", (0, 0)):
+            bot._run_browser(Mock(), args, "https://meet.soar.inc/chat/room", state, {"stop": False})
+        self.assertEqual(connect.call_count, 3)
+        self.assertEqual(connect.call_args.args[1].expected_call_id, "original")
+        self.assertFalse(connect.call_args.args[1].start_call)
+
+    def test_invited_browser_does_not_claim_join_on_visible_controls_without_media(self):
+        page, state = Mock(), Mock(rejoining=False)
+        page.url = "https://meet.soar.inc/chat/room"
+        current = [100.0]
+        page.wait_for_timeout.side_effect = lambda ms: current.__setitem__(0, current[0] + ms / 1000)
+        with patch.object(bot, "_get_comms", return_value=[{"id": "room"}]), patch.object(
+            bot, "_ring_answer"
+        ), patch.object(bot, "_call_connection", return_value=("participant_absent", "call")), patch.object(
+            bot.time, "monotonic", side_effect=lambda: current[0],
+        ):
+            self.assertEqual(bot._wait_for_call(page, page.url, state, {"stop": False},
+                                               expected_call="call", participant_id=USER["id"]), (False, None))
+        self.assertEqual(current[0], 115)
+        self.assertNotIn("in_call", state.set.call_args.kwargs)
+        self.assertIn("Could not connect", state.set.call_args.kwargs["error"])
+
     def test_share_restore_requires_confirmed_membership_in_original_call(self):
         for call_id, membership, expect_restore in (
             ("original", "connected", True),
@@ -270,6 +333,7 @@ class ServiceAuthTests(unittest.TestCase):
         ):
             with self.subTest(call_id=call_id, membership=membership):
                 page, share = Mock(), Mock()
+                share.phase = "idle"
                 page.is_closed.return_value = False
                 saved = (DASHBOARD, "FlowMind", Mock())
                 state = SimpleNamespace(call_id=call_id, recovery_share=("original", saved), set=Mock())
@@ -281,7 +345,32 @@ class ServiceAuthTests(unittest.TestCase):
                         self.assertTrue(check())
                     else:
                         share.restore_share.assert_not_called()
-                self.assertIsNone(state.recovery_share)
+                if membership == "participant_absent":
+                    self.assertEqual(state.recovery_share, ("original", saved))
+                else:
+                    self.assertIsNone(state.recovery_share)
+
+    def test_clean_browser_close_preserves_share_until_delayed_roster_confirms(self):
+        page, share = Mock(), Mock(phase="idle")
+        saved = (DASHBOARD, "FlowMind", Mock())
+        share.recovery_share.return_value = saved
+        state = Mock(call_id="original", leave_reason=None, recovery_share=None)
+        page.is_closed.return_value = True
+        stop = {"stop": False}
+        with bot._remember_share_if_browser_closes(page, share, state, stop):
+            pass
+        self.assertEqual(state.recovery_share, ("original", saved))
+        page.is_closed.return_value = False
+        with patch.object(bot, "_call_connection", side_effect=[
+            ("participant_absent", "original"),
+        ] * 5 + [("connected", "original")]):
+            for _ in range(5):
+                bot._restore_active_share(page, share, state, stop, "room", USER["id"], None)
+                share.restore_share.assert_not_called()
+                self.assertIsNotNone(state.recovery_share)
+            bot._restore_active_share(page, share, state, stop, "room", USER["id"], None)
+        self.assertEqual(share.restore_share.call_args.args[0], saved)
+        self.assertIsNone(state.recovery_share)
 
     def test_paused_stopped_and_unverified_shares_do_not_become_recovery_targets(self):
         obj = presentation.SoarPresentation(Mock(), Mock(), capture_key="capture")
@@ -417,15 +506,47 @@ class ServiceAuthTests(unittest.TestCase):
             presentation.Presentation, "_load_page", return_value=DASHBOARD
         ) as load:
             self.assertEqual(obj._load_page(tab, DASHBOARD), DASHBOARD)
-            load.assert_called_once_with(tab, DASHBOARD, timeout=15000)
-        obj._flowmind_client.open_flowmind.assert_called_once_with(context.request)
+            load.assert_called_once_with(tab, DASHBOARD, timeout=2500)
+        obj._flowmind_client.open_flowmind.assert_called_once_with(context.request, deadline=101.8)
         obj.phase, obj.url, obj.tab = "presenting", DASHBOARD, tab
+        future = Future()
+        obj._flowmind_executor = Mock()
+        obj._flowmind_executor.submit.return_value = future
         with patch.object(presentation.Presentation, "poll"), patch.object(
             presentation.time, "monotonic", return_value=340
         ):
             obj.poll()
-        self.assertEqual(obj._flowmind_client.open_flowmind.call_count, 2)
+            obj.poll()
+            obj._flowmind_executor.submit.assert_called_once()
+            future.set_result(([{"name": "auth", "domain": "build.soar.inc"}], 580))
+            context.add_cookies = Mock()
+            obj.poll()
+            context.add_cookies.assert_called_once()
+        obj._flowmind_client.open_flowmind.assert_called_once()
         self.assertIs(obj.tab, tab)
+
+    def test_slow_auth_and_navigation_share_one_deadline(self):
+        current = [100.0]
+        obj = presentation.SoarPresentation(Mock(), Mock(), capture_key="key", flowmind_client=Mock())
+
+        def timed_exchange(_request, *, deadline):
+            self.assertLessEqual(deadline - current[0], 1.800001)
+            current[0] = deadline
+            return 300
+
+        def timed_navigation(_tab, _url, *, timeout):
+            self.assertLessEqual(timeout, 2500)
+            current[0] += timeout / 1000
+            raise presentation.PresentationPageUnavailable("slow navigation")
+
+        obj._flowmind_client.open_flowmind.side_effect = timed_exchange
+        with patch.object(presentation.time, "monotonic", side_effect=lambda: current[0]), patch.object(
+            presentation.Presentation, "_load_page", side_effect=timed_navigation,
+        ) as load:
+            with self.assertRaisesRegex(presentation.PresentationError, "temporarily unavailable"):
+                obj._load_page(Mock(), DASHBOARD)
+        self.assertEqual(load.call_count, 2)
+        self.assertLessEqual(current[0], 106)
 
     def test_flowmind_auth_is_never_used_on_another_origin(self):
         obj = presentation.SoarPresentation(Mock(), Mock(), capture_key="key", flowmind_client=Mock())
@@ -470,6 +591,29 @@ class ServiceAuthTests(unittest.TestCase):
             shared_presentation._page_route(route, navigation_errors=errors)
         route.abort.assert_called_once()
         self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], presentation.PresentationPageUnavailable)
+
+    def test_intercepted_navigation_uses_remaining_time_including_redirects(self):
+        routes = Mock()
+        routes.request.url = DASHBOARD
+        redirect = SimpleNamespace(status=302, headers={"location": "/dashboard/next"})
+        current = [100.0]
+
+        def fetch(**options):
+            self.assertEqual(options["timeout"], 500)
+            current[0] += 0.5
+            return redirect
+
+        routes.fetch.side_effect = fetch
+        errors = []
+        with patch.dict(sys.modules, {
+            "tools.browser_url_policy": hermes_module("tools.browser_url_policy", url_blocked=lambda _url: False),
+        }), patch.object(shared_presentation, "_presentation_url", side_effect=lambda url: url), patch.object(
+            shared_presentation.time, "monotonic", side_effect=lambda: current[0],
+        ):
+            shared_presentation._page_route(routes, navigation_errors=errors, deadline=100.5)
+        routes.fetch.assert_called_once()
+        routes.abort.assert_called_once()
         self.assertIsInstance(errors[0], presentation.PresentationPageUnavailable)
 
     def test_service_mode_does_not_prompt_for_browser_sign_in(self):

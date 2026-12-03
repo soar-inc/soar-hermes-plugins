@@ -21,14 +21,15 @@ from plugins.google_meet.meet_bot import _BotState, _STATUS_FIELDS, _start_realt
 from plugins.google_meet.wake_caption import CaptionWake
 from utils import atomic_json_write
 
-from .invite_listener import active_call, valid_call_id
-from .service_auth import ServiceAuth, ServiceAuthError, chromium_env, refresh_interval
+from .invite_listener import ApiRefused, active_call, valid_call_id
+from .service_auth import ServiceAuth, ServiceAuthError, ServiceAuthUnavailable, chromium_env, refresh_interval
 from .session import ORIGIN, identity, meeting_url, read_json, workspace
 
 _FIRST_PARTICIPANT_WAIT_S = 10 * 60
 _CALL_CONTROL_GRACE_S = 5
 _CALL_PRESENCE_POLL_S = 2
 _REJOIN_DELAYS = (2, 5)
+_SHARE_RESTORE_WINDOW_S = 15
 
 
 # Soar's auto-PiP action moves the call to a floating window without captions.
@@ -114,9 +115,12 @@ def _click_if_visible(page, label):
 
 def _get_comms(page, path, *, timeout=5_000):
     response = page.request.get(f"{ORIGIN}/api/comms/v1/{path}", timeout=timeout, max_redirects=0)
-    if not response.ok:
-        raise ValueError(f"Soar Meet could not verify {path} (HTTP {response.status}).")
-    return response.json()
+    try:
+        if not response.ok:
+            raise ApiRefused(response.status)
+        return response.json()
+    finally:
+        response.dispose()
 
 
 def _ring_answer(page, conversations, target):
@@ -139,7 +143,7 @@ def _ring_answer(page, conversations, target):
     ).first
 
 
-def _wait_for_call(page, url, state, stop, *, until=None, start_call=False, expected_call=None):
+def _wait_for_call(page, url, state, stop, *, until=None, start_call=False, expected_call=None, participant_id=None):
     target_url = urlsplit(url)
     conversation_id = target_url.path.rsplit("/", 1)[-1]
     conversations = _get_comms(page, "conversations")
@@ -155,11 +159,13 @@ def _wait_for_call(page, url, state, stop, *, until=None, start_call=False, expe
     ).get_by_role("button", name="Join", exact=True).first
     rejoining = bool(expected_call and state.rejoining)
     join_timeout = 45 if expected_call is not None or until is None else 300
-    if rejoining:
+    if expected_call is not None:
+        # Leave time for the invite listener to retry within the original invite window.
         join_timeout = 15
     join_seconds = join_timeout if until is None else min(join_timeout, max(0, until - time.time()))
     deadline = time.monotonic() + join_seconds
     next_check = 0.0
+    next_media_check = 0.0
     attempted = False
     started_at = None
     while not stop["stop"] and time.monotonic() < deadline:
@@ -167,8 +173,23 @@ def _wait_for_call(page, url, state, stop, *, until=None, start_call=False, expe
         if current_url.netloc != target_url.netloc or current_url.path != target_url.path:
             raise ValueError("Soar Meet did not open the requested conversation.")
         if _button(page, "Leave call").is_visible():
-            state.set(in_call=True, joined_at=time.time())
-            return True, started_at
+            if expected_call is None:
+                state.set(in_call=True, joined_at=time.time())
+                return True, started_at
+            if time.monotonic() >= next_media_check:
+                presence, call_id = _call_connection(page, conversation_id, expected_call, participant_id)
+                next_media_check = time.monotonic() + 0.5
+                if presence == "connected" and call_id == expected_call:
+                    state.set(in_call=True, joined_at=time.time())
+                    return True, started_at
+                if presence in ("call_ended", "call_replaced"):
+                    if rejoining:
+                        state.set(leave_reason="call_ended")
+                    else:
+                        state.set(error="The invited Soar Meet call is no longer active.")
+                    return False, None
+            page.wait_for_timeout(250)
+            continue
         if not attempted and not current_url.query and time.monotonic() >= next_check:
             # The app strips join=1 after it checks for an active call.
             # Read fresh state before opening or confirming the start prompt.
@@ -224,7 +245,7 @@ def _active_call(page, conversation_id):
 def _call_occupancy(page, conversation_id):
     try:
         call = _active_call(page, conversation_id)
-    except (PlaywrightError, ValueError):
+    except (ApiRefused, PlaywrightError, ValueError):
         return None, None
     return (call.get("callId"), call.get("participants")) if call else (None, None)
 
@@ -242,7 +263,7 @@ def _call_connection(page, conversation_id, expected_call_id, participant_id):
             return "call_replaced", expected_call_id
         path = f"conversations/{quote(conversation_id, safe='')}/calls/{quote(call_id, safe='')}/participants"
         roster = _get_comms(page, path, timeout=2_000)
-    except (PlaywrightError, ValueError):
+    except (ApiRefused, PlaywrightError, ValueError):
         return "unverified", expected_call_id
     if not isinstance(roster, dict) or roster.get("callId") != call_id:
         return "unverified", expected_call_id
@@ -280,6 +301,8 @@ def _drain(page, state, realtime, wake, stop, *, conversation_id, participant_id
     alone_since = None
     primed = False
     previous_caption_surface = None
+    restore_deadline = time.monotonic() + _SHARE_RESTORE_WINDOW_S
+    next_restore_check = 0.0
     while not stop["stop"] and not page.is_closed():
         if until is not None and time.time() >= until:
             state.set(leave_reason="scheduled_end")
@@ -388,6 +411,13 @@ def _drain(page, state, realtime, wake, stop, *, conversation_id, participant_id
             if session.audio_bytes_out != state.audio_bytes_out:
                 state.set(audio_bytes_out=session.audio_bytes_out, last_audio_out_at=session.last_audio_out_at)
         if presentation is not None:
+            if state.recovery_share and now >= next_restore_check:
+                next_restore_check = now + 1
+                if now >= restore_deadline:
+                    state.recovery_share = None
+                    state.set(presentation_error="Dev couldn't verify its connection to restore sharing.")
+                else:
+                    _restore_active_share(page, presentation, state, stop, conversation_id, participant_id, until)
             presentation.poll()
         next_iteration = now + 0.25
         if listener and batch["open"]:
@@ -523,9 +553,9 @@ def _restore_active_share(page, presentation, state, stop, conversation_id, part
     saved = state.recovery_share
     if saved is None:
         return
-    state.recovery_share = None
     original_id, target = saved
-    if original_id != state.call_id:
+    if original_id != state.call_id or presentation.phase != "idle":
+        state.recovery_share = None
         return
 
     def can_restore():
@@ -537,17 +567,14 @@ def _restore_active_share(page, presentation, state, stop, conversation_id, part
         )
 
     try:
-        for _ in range(5):
-            if not can_restore():
-                return
-            status, member_call_id = _call_connection(page, conversation_id, original_id, participant_id)
-            if status in ("call_ended", "call_replaced"):
-                return
-            if status == "connected" and member_call_id == original_id:
-                presentation.restore_share(target, confirmed)
-                return
-            page.wait_for_timeout(200)
-        state.set(presentation_error="Dev couldn't verify its connection to restore sharing.")
+        if not can_restore():
+            return
+        status, member_call_id = _call_connection(page, conversation_id, original_id, participant_id)
+        if status in ("call_ended", "call_replaced"):
+            state.recovery_share = None
+        elif status == "connected" and member_call_id == original_id:
+            state.recovery_share = None
+            presentation.restore_share(target, confirmed)
     except PlaywrightError:
         if page.is_closed():
             raise
@@ -558,6 +585,21 @@ def _restore_active_share(page, presentation, state, stop, conversation_id, part
         message = str(exc) if isinstance(exc, PresentationError) else "Dev couldn't restore the previous screen share."
         state.set(presentation_error=message)
         print(f"Soar Meet share restore failed ({type(exc).__name__}).", file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
+def _remember_share_if_browser_closes(page, presentation, state, stop):
+    closed = False
+    try:
+        yield
+    except PlaywrightError as exc:
+        closed = type(exc).__name__ == "TargetClosedError"
+        raise
+    finally:
+        if (presentation is not None and state.call_id and not state.leave_reason and not stop["stop"]
+                and (closed or page.is_closed())):
+            if share := presentation.recovery_share():
+                state.recovery_share = (state.call_id, share)
 
 
 def _connect_browser(playwright, args, url, rt, state, stop):
@@ -616,7 +658,7 @@ def _connect_browser(playwright, args, url, rt, state, stop):
         page.goto(url, wait_until="domcontentloaded", timeout=30_000)
         state.set(join_attempted_at=time.time())
         connected, started_at = _wait_for_call(page, url, state, stop, until=args.until, start_call=args.start_call,
-                                               expected_call=expected_call)
+                                               expected_call=expected_call, participant_id=user["id"])
         if not connected:
             return
         call_id = expected_call or joined_id
@@ -650,23 +692,17 @@ def _connect_browser(playwright, args, url, rt, state, stop):
                                                     flowmind_client=service.flowmind)
                     agent_turn = SoarAgentTurn(presentation, args.wake_session)
                     state.set(presentation_state="idle")
-                    _restore_active_share(page, presentation, state, stop, conversation_id, user["id"], args.until)
                     threading.Thread(target=agent_turn.warm_up, name="soar-meet-warm-up", daemon=True).start()
             else:
                 _click_if_visible(page, "Mute microphone")
                 state.set(mic_state="muted")
-            _drain(page, state, rt, user["name"] if args.wake else None, stop,
-                   conversation_id=conversation_id, participant_id=user["id"],
-                   wake_session=args.wake_session, until=args.until,
-                   first_participant_deadline=state.first_participant_deadline,
-                   presentation=presentation, on_prompt=agent_turn, queue_ready=queue_ready,
-                   renew_session=renew_session)
-        except PlaywrightError as exc:
-            if (presentation is not None and state.call_id and not state.leave_reason and not stop["stop"]
-                    and (type(exc).__name__ == "TargetClosedError" or page.is_closed())):
-                if share := presentation.recovery_share():
-                    state.recovery_share = (state.call_id, share)
-            raise
+            with _remember_share_if_browser_closes(page, presentation, state, stop):
+                _drain(page, state, rt, user["name"] if args.wake else None, stop,
+                       conversation_id=conversation_id, participant_id=user["id"],
+                       wake_session=args.wake_session, until=args.until,
+                       first_participant_deadline=state.first_participant_deadline,
+                       presentation=presentation, on_prompt=agent_turn, queue_ready=queue_ready,
+                       renew_session=renew_session)
         finally:
             if presentation is not None:
                 with contextlib.suppress(Exception):
@@ -702,8 +738,10 @@ def _run_browser(playwright, args, url, state, stop):
                 state.set(realtime=True, realtime_device=rt["bridge_info"]["device_name"])
             _connect_browser(playwright, args, url, rt, state, stop)
             return
-        except (_BrowserClosed, _RejoinTimedOut, PlaywrightError) as exc:
+        except (_BrowserClosed, _RejoinTimedOut, ApiRefused, ServiceAuthUnavailable, PlaywrightError) as exc:
             if not isinstance(exc, _BrowserClosed) and not state.rejoining:
+                raise
+            if isinstance(exc, ApiRefused) and exc.status not in (408, 429) and not 500 <= exc.status < 600:
                 raise
             if stop["stop"]:
                 return
@@ -713,7 +751,12 @@ def _run_browser(playwright, args, url, state, stop):
             state.set(in_call=False, captioning=False, realtime_ready=False, error=None,
                       presentation_state="idle", presentation_tab=None, rejoining=True,
                       rejoin_attempts=attempt + 1)
-            reason = "The rejoin timed out" if isinstance(exc, _RejoinTimedOut) else "The browser connection closed"
+            if isinstance(exc, _RejoinTimedOut):
+                reason = "The rejoin timed out"
+            elif isinstance(exc, (ApiRefused, ServiceAuthUnavailable)):
+                reason = "Soar Meet temporarily unavailable"
+            else:
+                reason = "The browser connection closed"
         finally:
             rt["audio_stop"]["stop"] = True
             _teardown_realtime(rt)

@@ -2,6 +2,7 @@
 
 import base64
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote_plus, urlsplit
@@ -57,9 +58,14 @@ def _json(response, action):
     return payload
 
 
-def _post(request, endpoint, action, **kwargs):
+def _post(request, endpoint, action, *, deadline=None, **kwargs):
+    timeout = _TIMEOUT_MS
+    if deadline is not None:
+        timeout = min(timeout, int((deadline - time.monotonic()) * 1000))
+        if timeout <= 0:
+            raise ServiceAuthUnavailable(f"{action} ran out of time.")
     try:
-        return request.post(endpoint, timeout=_TIMEOUT_MS, max_redirects=0, **kwargs)
+        return request.post(endpoint, timeout=timeout, max_redirects=0, **kwargs)
     except Exception:
         # Playwright transport diagnostics can include the outgoing headers.
         raise ServiceAuthUnavailable(f"{action} could not be reached.") from None
@@ -76,10 +82,10 @@ class ServiceClient:
     client_id: str
     secret: str = field(repr=False)
 
-    def token(self, request):
+    def token(self, request, *, deadline=None):
         credentials = f"{quote_plus(self.client_id)}:{quote_plus(self.secret)}".encode("ascii")
         basic = base64.b64encode(credentials).decode("ascii")
-        response = _post(request, self.token_url, "Soar ID token endpoint",
+        response = _post(request, self.token_url, "Soar ID token endpoint", deadline=deadline,
                          headers={"Authorization": f"Basic {basic}"},
                          form={"grant_type": "client_credentials"})
         try:
@@ -95,9 +101,9 @@ class ServiceClient:
         finally:
             response.dispose()
 
-    def _exchange(self, request, endpoint, action, expected_status):
-        token, ttl = self.token(request)
-        response = _post(request, endpoint, action, headers={"Authorization": f"Bearer {token}"})
+    def _exchange(self, request, endpoint, action, expected_status, *, deadline=None):
+        token, ttl = self.token(request, deadline=deadline)
+        response = _post(request, endpoint, action, deadline=deadline, headers={"Authorization": f"Bearer {token}"})
         try:
             _check_status(response, expected_status, action)
             _session_cookie(response, action)
@@ -118,9 +124,9 @@ class ServiceClient:
     def open_comms(self, request):
         return self._exchange(request, f"{ORIGIN}/api/auth/dev-session", "Soar Meet session exchange", 200)
 
-    def open_flowmind(self, request):
+    def open_flowmind(self, request, *, deadline=None):
         return self._exchange(request, f"{FLOWMIND_ORIGIN}/api/auth/presentation-session",
-                              "FlowMind session exchange", 204)
+                              "FlowMind session exchange", 204, deadline=deadline)
 
 
 @dataclass(frozen=True)

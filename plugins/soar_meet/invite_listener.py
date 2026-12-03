@@ -120,13 +120,14 @@ def direct_invite(frame, user_id, now):
     if not isinstance(frame, dict) or frame.get("event") != "domain-event":
         return None
     data = frame.get("data")
-    if not isinstance(data, dict) or data.get("type") != "comms.call.invited":
+    if not isinstance(data, dict) or data.get("type") not in ("comms.call.invited", "comms.call.started"):
         return None
     actor, conversation = data.get("actor"), data.get("conversationId")
     payload = data.get("payload")
     if not isinstance(payload, dict) or not isinstance(actor, str) or not actor or actor == user_id:
         return None
-    call_id, invitees = payload.get("callId"), payload.get("invitees")
+    names_field = "namedInvitees" if data["type"] == "comms.call.started" else "invitees"
+    call_id, invitees = payload.get("callId"), payload.get(names_field)
     if not all(isinstance(value, str) and _ID.fullmatch(value) for value in (conversation, call_id)):
         return None
     if not isinstance(invitees, list) or user_id not in invitees:
@@ -181,7 +182,7 @@ def _report_availability(request):
         response.dispose()
 
 
-def _offer_join(request, user_id, conversation, call_id, sent_at):
+def _offer_join(request, user_id, conversation, call_id, sent_at, *, acknowledge=False):
     # Use the calendar watcher's lock through status checks and process launch.
     watcher = Path(get_hermes_home()) / "calendar-watcher"
     watcher.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -195,8 +196,6 @@ def _offer_join(request, user_id, conversation, call_id, sent_at):
                 if time.monotonic() >= deadline:
                     return False
                 time.sleep(0.2)
-        if not all(_idle(_hermes(plugin, "status")) for plugin in ("meet", "soar-meet")):
-            return False
         if time.time() - sent_at > _MAX_AGE or not active_call(request, conversation, call_id):
             return True
         roster = api_json(request, f"conversations/{conversation}/calls/{call_id}/participants")
@@ -204,23 +203,35 @@ def _offer_join(request, user_id, conversation, call_id, sent_at):
         if not isinstance(members, list) or not members:
             return False
         if user_id in members:
+            if not acknowledge:
+                return True
+            response = request.post(f"{ORIGIN}/api/comms/v1/calls/dev-invites/ack",
+                                    data={"conversationId": conversation, "callId": call_id},
+                                    timeout=3_000, max_redirects=0)
+            try:
+                body = response.json() if response.ok else None
+                return isinstance(body, dict) and body.get("admitted") is True
+            finally:
+                response.dispose()
+        if not all(_idle(_hermes(plugin, "status", timeout=2)) for plugin in ("meet", "soar-meet")):
+            return False
+        if time.time() - sent_at > _MAX_AGE:
             return True
         result = _hermes("soar-meet", "join", f"{ORIGIN}/chat/{conversation}", "--mode", "realtime",
                          "--wake", "--voice-share", "--expected-call-id", call_id)
         if result.get("ok"):
             print(f"Direct invite join launched (PID {result.get('pid')}).", flush=True)
-            return True
         return False
 
 
-def _offer_unseen(request, user_id, invite, seen, now):
+def _offer_unseen(request, user_id, invite, seen, now, *, acknowledge=False):
     if invite is None:
         return True
     seen.intersection_update(item for item in tuple(seen) if now - item[2] <= _MAX_AGE)
     # The live event and its ledger row can be stamped a few milliseconds apart.
     if any(item[:2] == invite[:2] and abs(item[2] - invite[2]) < 1 for item in seen):
         return True
-    handled = _offer_join(request, user_id, *invite)
+    handled = _offer_join(request, user_id, *invite, acknowledge=acknowledge)
     if handled:
         seen.add(invite)
     return handled
@@ -247,7 +258,7 @@ def _reconcile_invites(request, user_id, seen):
             continue
         now = time.time()
         if -5 <= now - sent_at <= _MAX_AGE:
-            handled = _offer_unseen(request, user_id, (conversation, call_id, sent_at), seen, now)
+            handled = _offer_unseen(request, user_id, (conversation, call_id, sent_at), seen, now, acknowledge=True)
             retry = retry or not handled
     return retry
 
@@ -269,14 +280,22 @@ def _listen(request, user, socket_url, seen, listen_for=240, recover_invites=Fal
         until = time.monotonic() + listen_for
         # Subscribe first to cover the race between the snapshot and live delivery.
         reconcile_at = time.monotonic() if recover_invites else None
+        pending_live = set()
         heartbeat_at = time.monotonic() if report_availability else None
         reported_replay_failure = False
         reported_heartbeat_failure = False
         while (remaining := until - time.monotonic()) > 0:
             if reconcile_at is not None and time.monotonic() >= reconcile_at:
                 try:
-                    retry = _reconcile_invites(request, user["id"], seen)
-                except (ApiRefused, PlaywrightError, ValueError) as exc:
+                    if recover_invites:
+                        retry = _reconcile_invites(request, user["id"], seen)
+                    else:
+                        now = time.time()
+                        for invite in tuple(pending_live):
+                            if now - invite[2] > _MAX_AGE or _offer_unseen(request, user["id"], invite, seen, now):
+                                pending_live.discard(invite)
+                        retry = bool(pending_live)
+                except (OSError, subprocess.SubprocessError, ApiRefused, PlaywrightError, ValueError) as exc:
                     if not reported_replay_failure:
                         print(f"Invite catch-up unavailable ({type(exc).__name__}), still listening live.", flush=True)
                         reported_replay_failure = True
@@ -303,9 +322,16 @@ def _listen(request, user, socket_url, seen, listen_for=240, recover_invites=Fal
             except (TimeoutError, ValueError):
                 continue
             now = time.time()
-            handled = _offer_unseen(request, user["id"], direct_invite(frame, user["id"], now), seen, now)
-            if not handled and recover_invites and reconcile_at is None:
-                reconcile_at = time.monotonic() + _RETRY_INVITE_S
+            invite = direct_invite(frame, user["id"], now)
+            try:
+                handled = _offer_unseen(request, user["id"], invite, seen, now, acknowledge=recover_invites)
+            except (OSError, subprocess.SubprocessError, ApiRefused, PlaywrightError, ValueError):
+                handled = False
+            if not handled and invite is not None:
+                if not recover_invites:
+                    pending_live.add(invite)
+                if reconcile_at is None:
+                    reconcile_at = time.monotonic() + _RETRY_INVITE_S
 
 
 def _listen_service(playwright, service, seen):

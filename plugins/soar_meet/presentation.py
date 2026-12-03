@@ -2,7 +2,7 @@
 
 import sys
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from plugins.google_meet.agent_turn import MeetAgentTurn
@@ -21,41 +21,65 @@ class SoarPresentation(Presentation):
         self._flowmind_client = flowmind_client
         self._flowmind_renew_at = 0
         self._flowmind_retry_at = 0
+        self._flowmind_refresh = None
+        self._flowmind_executor = None
+        self._flowmind_generation = 0
         self._recovery_picker = None
 
-    def _renew_flowmind(self):
+    def _renew_flowmind(self, deadline):
         started = time.monotonic()
-        ttl = self._flowmind_client.open_flowmind(self.meet.context.request)
+        self._flowmind_generation += 1
+        ttl = self._flowmind_client.open_flowmind(self.meet.context.request, deadline=deadline)
         self._flowmind_renew_at = started + refresh_interval(ttl)
         self._flowmind_retry_at = 0
 
-    def _renew_flowmind_for_share(self):
+    def _renew_flowmind_for_share(self, deadline):
         try:
-            self._renew_flowmind()
+            self._renew_flowmind(min(deadline, time.monotonic() + 1.8))
         except ServiceAuthUnavailable:
-            time.sleep(0.25)
-            self._renew_flowmind()
+            self._renew_flowmind(min(deadline, time.monotonic() + 1.8))
+
+    def _fetch_flowmind_cookies(self):
+        from playwright.sync_api import sync_playwright
+
+        started = time.monotonic()
+        with sync_playwright() as pw:
+            request = pw.request.new_context()
+            try:
+                ttl = self._flowmind_client.open_flowmind(request, deadline=started + 5)
+                cookies = request.storage_state()["cookies"]
+                cookies = [cookie for cookie in cookies if cookie["domain"].lstrip(".") == "build.soar.inc"]
+                if not cookies:
+                    raise ServiceAuthError("FlowMind did not issue a browser cookie for build.soar.inc.")
+                return cookies, started + refresh_interval(ttl)
+            finally:
+                request.dispose()
 
     def _load_page(self, tab, url, *, timeout=15000):
         if not self._flowmind_client or not _is_flowmind_origin(url):
             return super()._load_page(tab, url, timeout=timeout)
+        # Auth and every browser hop share one short budget on the caption thread.
+        deadline = time.monotonic() + min(timeout / 1000, 6 if timeout >= 15000 else 2)
         try:
             renewed = time.monotonic() >= self._flowmind_renew_at
             if renewed:
-                self._renew_flowmind_for_share()
+                self._renew_flowmind_for_share(deadline)
             retried_load = False
             while True:
                 try:
-                    return super()._load_page(tab, url, timeout=timeout)
+                    self.navigation_deadline = min(deadline, time.monotonic() + 2.5)
+                    budget_ms = int((self.navigation_deadline - time.monotonic()) * 1000)
+                    if budget_ms <= 0:
+                        raise PresentationPageUnavailable("The navigation budget expired.")
+                    return super()._load_page(tab, url, timeout=budget_ms)
                 except PresentationSignInRequired:
                     if renewed:
                         raise
-                    self._renew_flowmind_for_share()
+                    self._renew_flowmind_for_share(deadline)
                     renewed = True
                 except PresentationPageUnavailable:
                     if retried_load:
                         raise
-                    time.sleep(0.25)
                     retried_load = True
         except (ServiceAuthUnavailable, PresentationPageUnavailable) as exc:
             print(f"FlowMind presentation temporarily unavailable. {exc}", file=sys.stderr, flush=True)
@@ -65,17 +89,35 @@ class SoarPresentation(Presentation):
             raise PresentationError("Dev's FlowMind service access needs administrator attention.") from None
         except PresentationSignInRequired:
             raise PresentationError("Dev couldn't establish its FlowMind session. Try sharing again shortly.") from None
+        finally:
+            self.navigation_deadline = None
 
     def poll(self):
         super().poll()
         now = time.monotonic()
+        if self._flowmind_refresh is not None:
+            generation, future = self._flowmind_refresh
+            if not future.done():
+                return
+            self._flowmind_refresh = None
+            if generation == self._flowmind_generation and self.phase == "presenting" and self.url and _is_flowmind_origin(self.url):
+                try:
+                    cookies, renew_at = future.result()
+                    self.meet.context.add_cookies(cookies)
+                    self._flowmind_renew_at = renew_at
+                except Exception as exc:
+                    self._flowmind_retry_at = now + 10
+                    print(f"FlowMind browser session renewal delayed ({type(exc).__name__}).", file=sys.stderr, flush=True)
         if (self._flowmind_client and self.phase == "presenting" and self.url
                 and _is_flowmind_origin(self.url) and now >= max(self._flowmind_renew_at, self._flowmind_retry_at)):
-            try:
-                self._renew_flowmind()
-            except ServiceAuthError as exc:
-                self._flowmind_retry_at = now + 10
-                print(f"FlowMind browser session renewal delayed. {exc}", file=sys.stderr, flush=True)
+            if self._flowmind_executor is None:
+                self._flowmind_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="soar-flowmind-auth")
+            self._flowmind_refresh = self._flowmind_generation, self._flowmind_executor.submit(self._fetch_flowmind_cookies)
+
+    def close(self):
+        if self._flowmind_executor is not None:
+            self._flowmind_executor.shutdown(wait=False, cancel_futures=True)
+        super().close()
 
     def _tag_page(self, tab) -> None:
         tab.evaluate(_TAG_DASHBOARD, {"key": self.capture_key, "origin": ORIGIN})
