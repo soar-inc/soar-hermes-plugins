@@ -1,0 +1,7 @@
+name: soar_ai_notify
+version: 0.1.0
+description: "Tell the Comms server when a Soar AI answer or background task is ready (ids only, never text), so Comms can push a content-free notification. Off unless SOAR_AI_NOTIFY_ENABLED is set."
+author: Soar
+kind: standalone
+provides_hooks:
+  - post_llm_call
