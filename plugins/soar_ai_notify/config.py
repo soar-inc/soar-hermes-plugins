@@ -98,11 +98,13 @@ class Settings:
         if not self.issuer:
             out.append(ISSUER)
         if not self.client_secret:
-            out.append(CLIENT_SECRET_ENV)
+            # The setting's NAME, written out: never the value (CodeQL reads a
+            # constant called *SECRET* as if it held one).
+            out.append("SOAR_AI_NOTIFY_CLIENT_SECRET")  # secret-scan: allow (an env var name)
         if not self.hub_url:
             out.append(HUB_URL)
         if not self.hub_token:
-            out.append(HUB_TOKEN_ENV)
+            out.append("SOAR_AI_NOTIFY_HUB_TOKEN")  # secret-scan: allow (an env var name)
         return out
 
     def __repr__(self) -> str:  # never print a secret by accident
